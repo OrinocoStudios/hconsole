@@ -43,3 +43,10 @@ Open:
   user's MCP config; the allowed ones must go in `session/new.mcpServers`).
 - Over SSH the skill index points at local `SKILL.md` files while the native
   read tools are off: the remote-tools MCP needs a local `read_skill`.
+
+## Cliente ACP en Rust (crate `acp`, 2026-12-14)
+
+- JSON-RPC propio con hilos std: el crate `agent-client-protocol` 5.9 exige runtime async.
+- Driver con relevo: probado con CLIs reales en ambos sentidos (Claude → Codex «kiwi», Codex → Claude «teal») con `/switch`; el agente nuevo recuerda el dato por el texto de relevo.
+- El relevo automático por cuota solo se ha probado con agentes falsos que reproducen las señales registradas (chunk de límite de Claude, `insufficient_quota` de Codex, "Authentication required").
+- Pendiente: reanudar entre dos cuentas de Claude (`session/load` con `projects/` compartido) cuando exista la segunda cuenta; ubicación permanente de los adaptadores (hoy en el scratchpad).

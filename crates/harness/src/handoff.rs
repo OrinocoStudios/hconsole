@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::text::cap;
 
@@ -46,8 +46,10 @@ impl Transcript {
     }
 
     /// Records a file a tool call read or changed.
-    pub fn touch(&mut self, path: PathBuf) {
-        self.files.insert(path);
+    pub fn touch(&mut self, path: &Path) {
+        if !self.files.contains(path) {
+            self.files.insert(path.to_owned());
+        }
     }
 
     /// Text for the first prompt of the agent taking over from `from`.
@@ -97,9 +99,9 @@ mod tests {
         t.user("Fix the login bug");
         t.agent_chunk("Looking");
         t.agent_chunk(" at auth.rs");
-        t.touch(PathBuf::from("src/b.rs"));
-        t.touch(PathBuf::from("src/a.rs"));
-        t.touch(PathBuf::from("src/a.rs"));
+        t.touch(Path::new("src/b.rs"));
+        t.touch(Path::new("src/a.rs"));
+        t.touch(Path::new("src/a.rs"));
 
         let text = t.handoff("claude");
         assert!(text.starts_with("## Handoff"));

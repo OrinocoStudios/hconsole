@@ -1,0 +1,430 @@
+//! The driver against fake agents that replay what the real adapters send.
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, PipeWriter, Write, pipe};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use acp::driver::{DriveError, Driver, Event, Launched, Launcher};
+use acp::rpc::{Connection, Handler, RpcError};
+use config::{Agent, Profile};
+use harness::launch::LaunchSpec;
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Turn {
+    Reply,
+    /// Claude's synthetic usage-limit text, then a normal end of turn.
+    QuotaChunk,
+    /// An error response carrying a quota code.
+    QuotaError,
+    /// "Authentication required", as Claude answers with no login.
+    NoLogin,
+    /// A normal reply whose second chunk happens to open like a limit.
+    LimitWordsMidReply,
+}
+
+#[derive(Clone, Default)]
+struct Script {
+    turns: Vec<Turn>,
+    fail_auth: bool,
+    fail_load: bool,
+    no_session_id: bool,
+}
+
+/// Every message a fake agent received, by profile.
+type Logs = Arc<Mutex<HashMap<String, Vec<Value>>>>;
+
+struct Fakes {
+    scripts: HashMap<String, Script>,
+    logs: Logs,
+}
+
+impl Launcher for Fakes {
+    fn launch(&self, profile: &Profile, handler: Arc<dyn Handler>) -> io::Result<Launched> {
+        let script = self.scripts[&profile.name].clone();
+        let (client_in, mut agent_out) = pipe()?;
+        let (agent_in, client_out) = pipe()?;
+        let (name, logs) = (profile.name.clone(), self.logs.clone());
+        thread::spawn(move || {
+            let mut turns = script.turns.clone().into_iter();
+            for line in BufReader::new(agent_in).lines() {
+                let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                logs.lock()
+                    .unwrap()
+                    .entry(name.clone())
+                    .or_default()
+                    .push(msg.clone());
+                if msg.get("id").is_none() || msg.get("method").is_none() {
+                    continue;
+                }
+                let reply = match answer(&name, &script, &mut turns, &msg, &mut agent_out) {
+                    Ok(result) => json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}),
+                    Err(error) => json!({"jsonrpc": "2.0", "id": msg["id"], "error": error}),
+                };
+                writeln!(agent_out, "{reply}").unwrap();
+            }
+        });
+        Ok(Launched {
+            connection: Connection::new(BufReader::new(client_in), client_out, handler),
+            spec: LaunchSpec {
+                auth_method: Some("login".into()),
+                session_new: json!({"mcpServers": [], "_meta": {"from": profile.name}}),
+                ..LaunchSpec::default()
+            },
+        })
+    }
+}
+
+fn chunk(text: &str) -> Value {
+    json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s",
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
+}
+
+/// The fake agent's answer: a result, or an error object.
+fn answer(
+    name: &str,
+    script: &Script,
+    turns: &mut impl Iterator<Item = Turn>,
+    msg: &Value,
+    out: &mut PipeWriter,
+) -> Result<Value, Value> {
+    let mut say = |text: &str| writeln!(out, "{}", chunk(text)).unwrap();
+    let end_turn = json!({"stopReason": "end_turn"});
+    match msg["method"].as_str().unwrap() {
+        "initialize" => {
+            Ok(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}))
+        }
+        "authenticate" if script.fail_auth => {
+            Err(json!({"code": -32000, "message": "not logged in"}))
+        }
+        "authenticate" => Ok(json!({})),
+        "session/new" if script.no_session_id => Ok(json!({})),
+        "session/new" => Ok(json!({"sessionId": format!("s-{name}")})),
+        "session/load" if script.fail_load => {
+            Err(json!({"code": -32002, "message": "no such session"}))
+        }
+        "session/load" => {
+            say("replayed history");
+            Ok(Value::Null)
+        }
+        "session/prompt" => match turns.next().unwrap_or(Turn::Reply) {
+            Turn::Reply => {
+                say(&format!("reply from {name}"));
+                Ok(end_turn)
+            }
+            Turn::QuotaChunk => {
+                say("You've hit your limit · resets 3pm");
+                Ok(end_turn)
+            }
+            Turn::QuotaError => Err(json!({"code": -32000, "message": "quota",
+                "data": {"type": "insufficient_quota"}})),
+            Turn::LimitWordsMidReply => {
+                say("Set it per route. ");
+                say("Usage limits apply per client.");
+                Ok(end_turn)
+            }
+            Turn::NoLogin => Err(json!({"code": -32000, "message": "Authentication required"})),
+        },
+        _ => Err(json!({"code": -32601, "message": "unknown"})),
+    }
+}
+
+fn profile(name: &str, agent: Agent) -> Profile {
+    Profile {
+        name: name.into(),
+        ..Profile::of(agent)
+    }
+}
+
+struct Run {
+    driver: Driver<Fakes>,
+    events: Receiver<Event>,
+    logs: Logs,
+}
+
+fn start(profiles: &[(&str, Agent, Script)]) -> Result<Run, DriveError> {
+    let logs = Logs::default();
+    let fakes = Fakes {
+        scripts: profiles
+            .iter()
+            .map(|(n, _, s)| (n.to_string(), s.clone()))
+            .collect(),
+        logs: logs.clone(),
+    };
+    let (tx, events) = channel();
+    let driver = Driver::start(
+        fakes,
+        profiles.iter().map(|(n, a, _)| profile(n, *a)).collect(),
+        PathBuf::from("/work"),
+        tx,
+        Arc::new(|method: &str, _: &Value| Err(RpcError::method_not_found(method))),
+    )?;
+    Ok(Run {
+        driver,
+        events,
+        logs,
+    })
+}
+
+fn quota_then(turn: Turn) -> Script {
+    Script {
+        turns: vec![turn],
+        ..Script::default()
+    }
+}
+
+/// The text of every prompt `name` received.
+fn prompts(run: &Run, name: &str) -> Vec<String> {
+    sent(run, name, "session/prompt")
+        .iter()
+        .map(|p| p["prompt"][0]["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn sent(run: &Run, name: &str, method: &str) -> Vec<Value> {
+    run.logs
+        .lock()
+        .unwrap()
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter(|m| m["method"] == method)
+        .map(|m| m["params"].clone())
+        .collect()
+}
+
+fn events(run: &Run) -> Vec<Event> {
+    run.events.try_iter().collect()
+}
+
+#[test]
+fn sets_the_session_up_as_the_launch_asks() {
+    let run = start(&[("a", Agent::Claude, Script::default())]).unwrap();
+    let new = &sent(&run, "a", "session/new")[0];
+    assert_eq!(new["cwd"], "/work");
+    assert_eq!(new["_meta"]["from"], "a");
+    assert_eq!(sent(&run, "a", "authenticate")[0]["methodId"], "login");
+    let init = &sent(&run, "a", "initialize")[0];
+    assert_eq!(init["clientCapabilities"]["terminal"], false);
+}
+
+#[test]
+fn prompts_go_to_the_first_profile() {
+    let mut run = start(&[("a", Agent::Claude, Script::default())]).unwrap();
+    let result = run.driver.prompt("hello").unwrap();
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(prompts(&run, "a"), ["hello"]);
+    assert!(events(&run).contains(&Event::Update(chunk("reply from a"))));
+}
+
+#[test]
+fn a_usage_limit_hands_the_session_to_the_next_agent() {
+    let mut run = start(&[
+        ("a", Agent::Claude, quota_then(Turn::QuotaChunk)),
+        ("b", Agent::Codex, Script::default()),
+    ])
+    .unwrap();
+    run.driver.prompt("fix the login bug").unwrap();
+
+    assert_eq!(run.driver.active(), "b");
+    let handoff = &prompts(&run, "b")[0];
+    assert!(handoff.starts_with("## Handoff"), "{handoff}");
+    assert_eq!(handoff.matches("fix the login bug").count(), 1, "{handoff}");
+    assert!(!handoff.contains("hit your limit"), "{handoff}");
+    let seen = events(&run);
+    assert!(seen.contains(&Event::Relay {
+        from: "a".into(),
+        to: "b".into()
+    }));
+    assert!(seen.contains(&Event::Update(chunk("reply from b"))));
+}
+
+#[test]
+fn a_quota_error_hands_over_too() {
+    let mut run = start(&[
+        ("a", Agent::Codex, quota_then(Turn::QuotaError)),
+        ("b", Agent::Grok, Script::default()),
+    ])
+    .unwrap();
+    assert_eq!(run.driver.prompt("hi").unwrap()["stopReason"], "end_turn");
+    assert_eq!(run.driver.active(), "b");
+}
+
+#[test]
+fn the_same_agent_on_another_account_resumes_the_conversation() {
+    let mut run = start(&[
+        ("claude-1", Agent::Claude, quota_then(Turn::QuotaChunk)),
+        ("claude-2", Agent::Claude, Script::default()),
+    ])
+    .unwrap();
+    run.driver.prompt("fix the login bug").unwrap();
+
+    assert_eq!(
+        sent(&run, "claude-2", "session/load")[0]["sessionId"],
+        "s-claude-1"
+    );
+    assert_eq!(prompts(&run, "claude-2"), ["fix the login bug"]);
+    assert!(
+        !events(&run).contains(&Event::Update(chunk("replayed history"))),
+        "a resumed history is not shown again"
+    );
+}
+
+#[test]
+fn a_failed_resume_falls_back_to_the_handoff() {
+    let mut run = start(&[
+        ("claude-1", Agent::Claude, quota_then(Turn::QuotaChunk)),
+        (
+            "claude-2",
+            Agent::Claude,
+            Script {
+                fail_load: true,
+                ..Script::default()
+            },
+        ),
+    ])
+    .unwrap();
+    run.driver.prompt("fix it").unwrap();
+    assert!(prompts(&run, "claude-2")[0].starts_with("## Handoff"));
+}
+
+#[test]
+fn a_profile_that_cannot_log_in_is_skipped() {
+    let mut run = start(&[
+        ("a", Agent::Claude, quota_then(Turn::QuotaChunk)),
+        (
+            "b",
+            Agent::Codex,
+            Script {
+                fail_auth: true,
+                ..Script::default()
+            },
+        ),
+        ("c", Agent::Claude, quota_then(Turn::NoLogin)),
+        ("d", Agent::Grok, Script::default()),
+    ])
+    .unwrap();
+    run.driver.prompt("hi").unwrap();
+
+    assert_eq!(run.driver.active(), "d");
+    let skipped: Vec<String> = events(&run)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Skipped { profile, .. } => Some(profile),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(skipped, ["b", "c"]);
+}
+
+#[test]
+fn when_every_profile_is_out_the_error_says_so() {
+    let mut run = start(&[
+        ("a", Agent::Claude, quota_then(Turn::QuotaChunk)),
+        ("b", Agent::Codex, quota_then(Turn::QuotaError)),
+    ])
+    .unwrap();
+    assert!(matches!(
+        run.driver.prompt("hi"),
+        Err(DriveError::Exhausted)
+    ));
+}
+
+#[test]
+fn other_errors_are_returned_without_a_relay() {
+    let mut run = start(&[
+        ("a", Agent::Claude, quota_then(Turn::NoLogin)),
+        ("b", Agent::Codex, Script::default()),
+    ])
+    .unwrap();
+    assert!(matches!(run.driver.prompt("hi"), Err(DriveError::Rpc(_))));
+    assert_eq!(run.driver.active(), "a");
+}
+
+#[test]
+fn switching_by_hand_carries_the_conversation_over() {
+    let mut run = start(&[
+        ("a", Agent::Claude, Script::default()),
+        ("b", Agent::Codex, Script::default()),
+    ])
+    .unwrap();
+    run.driver.prompt("remember the word kiwi").unwrap();
+    run.driver.switch("b").unwrap();
+    run.driver.prompt("which word?").unwrap();
+
+    assert_eq!(run.driver.active(), "b");
+    let first = &prompts(&run, "b")[0];
+    assert!(first.starts_with("## Handoff"), "{first}");
+    assert!(
+        first.contains("remember the word kiwi") && first.contains("which word?"),
+        "{first}"
+    );
+    assert!(first.contains("reply from a"), "{first}");
+}
+
+#[test]
+fn switching_to_another_account_of_the_same_agent_resumes() {
+    let mut run = start(&[
+        ("claude-1", Agent::Claude, Script::default()),
+        ("claude-2", Agent::Claude, Script::default()),
+    ])
+    .unwrap();
+    run.driver.prompt("hello").unwrap();
+    run.driver.switch("claude-2").unwrap();
+    run.driver.prompt("again").unwrap();
+    assert_eq!(prompts(&run, "claude-2"), ["again"]);
+}
+
+#[test]
+fn switching_to_an_unknown_profile_keeps_the_session() {
+    let mut run = start(&[("a", Agent::Claude, Script::default())]).unwrap();
+    assert!(run.driver.switch("nope").is_err());
+    assert_eq!(run.driver.active(), "a");
+}
+
+#[test]
+fn limit_words_inside_a_reply_are_not_a_usage_limit() {
+    let mut run = start(&[
+        ("a", Agent::Claude, quota_then(Turn::LimitWordsMidReply)),
+        ("b", Agent::Codex, Script::default()),
+    ])
+    .unwrap();
+    run.driver.prompt("how do I rate limit nginx?").unwrap();
+    assert_eq!(run.driver.active(), "a");
+}
+
+#[test]
+fn a_session_without_an_id_does_not_start() {
+    let run = start(&[(
+        "a",
+        Agent::Claude,
+        Script {
+            no_session_id: true,
+            ..Script::default()
+        },
+    )]);
+    assert!(matches!(run, Err(DriveError::Exhausted)));
+}
+
+#[test]
+fn switching_to_the_active_profile_changes_nothing() {
+    let mut run = start(&[("a", Agent::Claude, Script::default())]).unwrap();
+    run.driver.switch("a").unwrap();
+    assert_eq!(sent(&run, "a", "initialize").len(), 1);
+}
+
+#[test]
+fn the_handoff_names_the_profile_that_ran_out() {
+    let mut run = start(&[
+        ("a", Agent::Claude, quota_then(Turn::QuotaChunk)),
+        ("b", Agent::Codex, quota_then(Turn::NoLogin)),
+        ("c", Agent::Grok, Script::default()),
+    ])
+    .unwrap();
+    run.driver.prompt("hi").unwrap();
+    let handoff = &prompts(&run, "c")[0];
+    assert!(handoff.contains("from a,"), "{handoff}");
+}

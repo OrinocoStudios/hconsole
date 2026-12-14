@@ -1,11 +1,11 @@
 //! Prepares an agent's launch exactly as the app will and prints it as JSON,
 //! so a probe can start the real adapter with it.
 //! Usage: cargo run -p harness --example launch -- <claude|codex|grok> <state dir>
-//! Env: DISABLED=a,b  ENABLED_MCPS=x,y  GROK_INSPECT=<file with `grok inspect --json`>
+//! Env: PROFILE_HOME=<account dir>  DISABLED=a,b  ENABLED_MCPS=x,y  GROK_INSPECT=<file with `grok inspect --json`>
 
 use std::path::PathBuf;
 
-use config::Agent;
+use config::{Agent, Profile};
 use harness::launch::{Dirs, Request, prepare};
 
 fn list(var: &str) -> Vec<String> {
@@ -21,11 +21,10 @@ fn list(var: &str) -> Vec<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let agent = match args.first().map(String::as_str) {
-        Some("codex") => Agent::Codex,
-        Some("grok") => Agent::Grok,
-        _ => Agent::Claude,
-    };
+    let agent = Agent::ALL
+        .into_iter()
+        .find(|a| args.first().is_some_and(|name| name == a.name()))
+        .unwrap_or_default();
     let user_home = PathBuf::from(std::env::var("HOME").expect("HOME"));
     let roots = [".claude/skills", ".agents/skills", ".codex/skills"].map(|r| user_home.join(r));
     let skills = harness::skills::discover(&roots);
@@ -44,7 +43,11 @@ fn main() {
         grok_process_plugins: &harness::grok_home::process_plugins(&inspect),
         remote_tools: None,
     };
-    let spec = prepare(agent, &dirs, &request).expect("prepare");
+    let profile = Profile {
+        home: std::env::var("PROFILE_HOME").ok().map(PathBuf::from),
+        ..Profile::of(agent)
+    };
+    let spec = prepare(&profile, &dirs, &request).expect("prepare");
     let env: serde_json::Map<String, serde_json::Value> =
         spec.env.into_iter().map(|(k, v)| (k, v.into())).collect();
     let out = serde_json::json!({

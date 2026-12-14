@@ -13,6 +13,18 @@ pub enum Agent {
     Grok,
 }
 
+impl Agent {
+    pub const ALL: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Grok];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Grok => "grok",
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -20,6 +32,41 @@ pub struct Config {
     pub skills: SkillsConfig,
     pub harness: HarnessConfig,
     pub mcps: McpsConfig,
+    /// Agent accounts the user can work with; empty means one per agent
+    /// with its usual login.
+    pub profiles: Vec<Profile>,
+    pub relay: RelayConfig,
+}
+
+/// One agent with one account: `home` is that account's config dir (for
+/// Claude its `CLAUDE_CONFIG_DIR`, for Codex and Grok the dir holding
+/// `auth.json`); none means the agent's usual one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub name: String,
+    pub agent: Agent,
+    #[serde(default)]
+    pub home: Option<PathBuf>,
+}
+
+impl Profile {
+    /// The agent with its usual account, named after the agent.
+    pub fn of(agent: Agent) -> Self {
+        Self {
+            name: agent.name().into(),
+            agent,
+            home: None,
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayConfig {
+    /// Profile names to hand a session to, in turn, when one runs out of
+    /// quota; empty means every profile, the default agent's first.
+    pub order: Vec<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
@@ -53,6 +100,22 @@ pub struct McpsConfig {
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
+    }
+
+    pub fn profiles(&self) -> Vec<Profile> {
+        if self.profiles.is_empty() {
+            return Agent::ALL.map(Profile::of).to_vec();
+        }
+        self.profiles.clone()
+    }
+
+    pub fn relay_order(&self) -> Vec<String> {
+        if !self.relay.order.is_empty() {
+            return self.relay.order.clone();
+        }
+        let mut profiles = self.profiles();
+        profiles.sort_by_key(|p| p.agent != self.agent.default);
+        profiles.into_iter().map(|p| p.name).collect()
     }
 }
 
@@ -89,6 +152,51 @@ mod tests {
             Some(PathBuf::from("/tmp/preamble.md"))
         );
         assert_eq!(config.mcps.enabled, ["obsidian"]);
+    }
+
+    #[test]
+    fn without_profiles_there_is_one_per_agent_and_the_default_goes_first() {
+        let config = Config::from_toml("[agent]\ndefault = \"grok\"").unwrap();
+        let names: Vec<String> = config.profiles().into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["claude", "codex", "grok"]);
+        assert_eq!(config.relay_order(), ["grok", "claude", "codex"]);
+        assert_eq!(config.profiles()[0], Profile::of(Agent::Claude));
+    }
+
+    #[test]
+    fn reads_profiles_and_relay_order() {
+        let config = Config::from_toml(
+            r#"
+            [[profiles]]
+            name = "claude-2"
+            agent = "claude"
+            home = "~/.claude-cuenta2"
+            [[profiles]]
+            name = "codex"
+            agent = "codex"
+            [relay]
+            order = ["claude-2", "codex"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.profiles()[0],
+            Profile {
+                name: "claude-2".into(),
+                agent: Agent::Claude,
+                home: Some(PathBuf::from("~/.claude-cuenta2")),
+            }
+        );
+        assert_eq!(config.relay_order(), ["claude-2", "codex"]);
+    }
+
+    #[test]
+    fn agent_names_match_the_config_spelling() {
+        for agent in Agent::ALL {
+            let parsed: AgentConfig =
+                toml::from_str(&format!("default = \"{}\"", agent.name())).unwrap();
+            assert_eq!(parsed.default, agent);
+        }
     }
 
     #[test]

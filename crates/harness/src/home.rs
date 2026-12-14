@@ -31,15 +31,18 @@ pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
 pub fn link_login(home: &Path, user_dir: &Path, login_hint: &str) -> io::Result<()> {
     let user_auth = user_dir.join("auth.json");
     if !user_auth.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{} not found: run `{login_hint}` first",
-                user_auth.display()
-            ),
-        ));
+        return Err(not_found(&user_auth, login_hint));
     }
     replace_link(&user_auth, &home.join("auth.json"))
+}
+
+/// The error for a missing login: what is missing and the command that
+/// makes it.
+pub fn not_found(path: &Path, login_command: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("{} not found: run `{login_command}` first", path.display()),
+    )
 }
 
 /// Links `user_dir/name` into `home` when the user has it.

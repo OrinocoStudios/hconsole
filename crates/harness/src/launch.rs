@@ -8,12 +8,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
 
-use config::Agent;
+use config::{Agent, Profile};
 use serde_json::{Value, json};
 
 use crate::grok_home::{self, GrokSetup};
 use crate::skills::{self, Skill};
-use crate::{codex_home, preamble};
+use crate::{codex_home, home, preamble};
 
 /// A stdio MCP server, as ACP's `session/new` takes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,7 +57,8 @@ pub struct LaunchSpec {
     pub session_new: Value,
 }
 
-pub fn prepare(agent: Agent, dirs: &Dirs, request: &Request) -> io::Result<LaunchSpec> {
+pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<LaunchSpec> {
+    let agent = profile.agent;
     let indexed = || {
         let enabled = skills::enabled(request.skills, request.disabled_skills);
         preamble::build(request.base_preamble, &enabled)
@@ -72,6 +73,7 @@ pub fn prepare(agent: Agent, dirs: &Dirs, request: &Request) -> io::Result<Launc
             }
             LaunchSpec {
                 program: "claude-agent-acp".into(),
+                env: claude_account(profile, dirs)?,
                 session_new: json!({
                     "mcpServers": remote(),
                     "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": indexed()}]},
@@ -81,8 +83,9 @@ pub fn prepare(agent: Agent, dirs: &Dirs, request: &Request) -> io::Result<Launc
             }
         }
         Agent::Codex => {
-            let home = home_dir(dirs, "codex", request.enabled_mcps);
-            codex_home::prepare(&home, &dirs.user_home.join(".codex"), request.enabled_mcps)?;
+            let account = account_dir(profile, dirs);
+            let home = home_dir(dirs, agent.name(), (request.enabled_mcps, &account));
+            codex_home::prepare(&home, &account, request.enabled_mcps)?;
             let mut config = json!({ "developer_instructions": indexed() });
             if over_ssh {
                 config["features"] = json!({"shell_tool": false, "unified_exec": false, "apply_patch_freeform": false});
@@ -104,8 +107,9 @@ pub fn prepare(agent: Agent, dirs: &Dirs, request: &Request) -> io::Result<Launc
                 process_plugins: request.grok_process_plugins,
                 enabled_mcps: request.enabled_mcps,
             };
-            let home = home_dir(dirs, "grok", &setup);
-            grok_home::prepare(&home, &dirs.user_home.join(".grok"), &setup)?;
+            let account = account_dir(profile, dirs);
+            let home = home_dir(dirs, agent.name(), (&setup, &account));
+            grok_home::prepare(&home, &account, &setup)?;
             LaunchSpec {
                 program: "grok".into(),
                 args: vec!["agent".into(), "stdio".into()],
@@ -115,6 +119,41 @@ pub fn prepare(agent: Agent, dirs: &Dirs, request: &Request) -> io::Result<Launc
             }
         }
     })
+}
+
+/// The profile's account dir: its `home`, with `~` for the user's home, or
+/// the agent's usual dir (`~/.claude`, `~/.codex`, `~/.grok`).
+fn account_dir(profile: &Profile, dirs: &Dirs) -> PathBuf {
+    match &profile.home {
+        Some(home) => match home.strip_prefix("~") {
+            Ok(rest) => dirs.user_home.join(rest),
+            Err(_) => home.clone(),
+        },
+        None => dirs.user_home.join(format!(".{}", profile.agent.name())),
+    }
+}
+
+/// The env that points Claude Code at a second account. Claude keeps its
+/// login per config dir; its session history is shared with the usual
+/// account (`projects/`), so a session can move between the two whole.
+fn claude_account(profile: &Profile, dirs: &Dirs) -> io::Result<Vec<(String, String)>> {
+    let usual = account_dir(&Profile::of(Agent::Claude), dirs);
+    let account = account_dir(profile, dirs);
+    if account == usual {
+        return Ok(Vec::new());
+    }
+    if !account.is_dir() {
+        let login = format!("CLAUDE_CONFIG_DIR={} claude auth login", account.display());
+        return Err(home::not_found(&account, &login));
+    }
+    // An account that already has its own history keeps it.
+    if account.join("projects").symlink_metadata().is_err() {
+        home::link_optional(&account, &usual, "projects")?;
+    }
+    Ok(vec![(
+        "CLAUDE_CONFIG_DIR".into(),
+        account.display().to_string(),
+    )])
 }
 
 /// The private home for one setup of `agent`. Sessions with the same setup
@@ -218,7 +257,7 @@ mod tests {
     fn claude_gets_preamble_with_index_of_enabled_skills_and_no_user_settings() {
         let f = fixture();
         let s = prepare(
-            Agent::Claude,
+            &Profile::of(Agent::Claude),
             &f.dirs,
             &request(&f, &["video".into()], false),
         )
@@ -246,7 +285,12 @@ mod tests {
     #[test]
     fn claude_over_ssh_gets_remote_tools_and_no_native_ones() {
         let f = fixture();
-        let s = prepare(Agent::Claude, &f.dirs, &request(&f, &[], true)).unwrap();
+        let s = prepare(
+            &Profile::of(Agent::Claude),
+            &f.dirs,
+            &request(&f, &[], true),
+        )
+        .unwrap();
         assert_eq!(
             s.session_new["mcpServers"],
             json!([{"name": "remote", "command": "orinoco-remote", "args": ["--host", "homelab"],
@@ -264,7 +308,7 @@ mod tests {
     fn codex_runs_in_a_private_home_with_the_harness_skill_index() {
         let f = fixture();
         let s = prepare(
-            Agent::Codex,
+            &Profile::of(Agent::Codex),
             &f.dirs,
             &request(&f, &["video".into()], false),
         )
@@ -291,7 +335,7 @@ mod tests {
     #[test]
     fn codex_over_ssh_turns_off_shell_and_patch_tools() {
         let f = fixture();
-        let s = prepare(Agent::Codex, &f.dirs, &request(&f, &[], true)).unwrap();
+        let s = prepare(&Profile::of(Agent::Codex), &f.dirs, &request(&f, &[], true)).unwrap();
         let config: Value = serde_json::from_str(env(&s, "CODEX_CONFIG").unwrap()).unwrap();
         assert_eq!(
             config["features"],
@@ -300,11 +344,96 @@ mod tests {
         assert_eq!(s.session_new["mcpServers"][0]["name"], "remote");
     }
 
+    fn profile(agent: Agent, home: &str) -> Profile {
+        Profile {
+            home: Some(PathBuf::from(home)),
+            ..Profile::of(agent)
+        }
+    }
+
+    #[test]
+    fn claude_default_account_keeps_its_own_config_dir() {
+        let f = fixture();
+        let s = prepare(
+            &Profile::of(Agent::Claude),
+            &f.dirs,
+            &request(&f, &[], false),
+        )
+        .unwrap();
+        assert_eq!(env(&s, "CLAUDE_CONFIG_DIR"), None);
+    }
+
+    #[test]
+    fn claude_second_account_uses_its_config_dir_and_shares_session_history() {
+        let f = fixture();
+        fs::create_dir_all(f.dirs.user_home.join(".claude/projects")).unwrap();
+        fs::create_dir_all(f.dirs.user_home.join(".claude-2")).unwrap();
+
+        let s = prepare(
+            &profile(Agent::Claude, "~/.claude-2"),
+            &f.dirs,
+            &request(&f, &[], false),
+        )
+        .unwrap();
+
+        let account = f.dirs.user_home.join(".claude-2");
+        assert_eq!(env(&s, "CLAUDE_CONFIG_DIR"), account.to_str());
+        assert_eq!(
+            fs::read_link(account.join("projects")).unwrap(),
+            f.dirs.user_home.join(".claude/projects")
+        );
+    }
+
+    #[test]
+    fn claude_account_without_its_dir_says_how_to_log_in() {
+        let f = fixture();
+        let err = prepare(
+            &profile(Agent::Claude, "~/.claude-2"),
+            &f.dirs,
+            &request(&f, &[], false),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("claude auth login"), "{err}");
+    }
+
+    #[test]
+    fn codex_account_profile_logs_in_with_that_account() {
+        let f = fixture();
+        let account = f.dirs.user_home.join(".codex-2");
+        fs::create_dir_all(&account).unwrap();
+        fs::write(account.join("auth.json"), "{}").unwrap();
+
+        let second = prepare(
+            &profile(Agent::Codex, "~/.codex-2"),
+            &f.dirs,
+            &request(&f, &[], false),
+        )
+        .unwrap();
+        let first = prepare(
+            &Profile::of(Agent::Codex),
+            &f.dirs,
+            &request(&f, &[], false),
+        )
+        .unwrap();
+
+        let home = PathBuf::from(env(&second, "CODEX_HOME").unwrap());
+        assert_eq!(
+            fs::read_link(home.join("auth.json")).unwrap(),
+            account.join("auth.json")
+        );
+        assert_ne!(env(&second, "CODEX_HOME"), env(&first, "CODEX_HOME"));
+    }
+
     #[test]
     fn each_distinct_setup_gets_its_own_home_and_the_same_one_reuses_it() {
         let f = fixture();
         let home = |disabled: &[String]| {
-            let s = prepare(Agent::Grok, &f.dirs, &request(&f, disabled, false)).unwrap();
+            let s = prepare(
+                &Profile::of(Agent::Grok),
+                &f.dirs,
+                &request(&f, disabled, false),
+            )
+            .unwrap();
             env(&s, "GROK_HOME").unwrap().to_owned()
         };
         let plain = home(&[]);
@@ -316,7 +445,12 @@ mod tests {
     #[test]
     fn grok_runs_in_a_private_home_and_authenticates() {
         let f = fixture();
-        let s = prepare(Agent::Grok, &f.dirs, &request(&f, &["video".into()], true)).unwrap();
+        let s = prepare(
+            &Profile::of(Agent::Grok),
+            &f.dirs,
+            &request(&f, &["video".into()], true),
+        )
+        .unwrap();
         assert_eq!(
             (s.program.as_str(), s.args.as_slice()),
             ("grok", &["agent".to_owned(), "stdio".to_owned()][..])

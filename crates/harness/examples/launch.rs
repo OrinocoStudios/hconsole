@@ -34,6 +34,7 @@ fn main() {
     let dirs = Dirs {
         user_home,
         state: PathBuf::from(args.get(1).expect("state dir")),
+        adapters: installed_adapters(),
     };
     let request = Request {
         base_preamble: "Start every reply with the exact marker [OH].",
@@ -55,4 +56,13 @@ fn main() {
         "auth_method": spec.auth_method, "session_new": spec.session_new,
     });
     println!("{out}");
+}
+
+/// The adapters `npm install --prefix adapters` put in this repo, if any.
+fn installed_adapters() -> Option<PathBuf> {
+    let dir = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../adapters/node_modules/.bin"
+    ));
+    dir.is_dir().then_some(dir)
 }

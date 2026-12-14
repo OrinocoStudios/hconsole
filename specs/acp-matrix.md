@@ -50,3 +50,9 @@ Open:
 - Driver con relevo: probado con CLIs reales en ambos sentidos (Claude → Codex «kiwi», Codex → Claude «teal») con `/switch`; el agente nuevo recuerda el dato por el texto de relevo.
 - El relevo automático por cuota solo se ha probado con agentes falsos que reproducen las señales registradas (chunk de límite de Claude, `insufficient_quota` de Codex, "Authentication required").
 - Pendiente: reanudar entre dos cuentas de Claude (`session/load` con `projects/` compartido) cuando exista la segunda cuenta; ubicación permanente de los adaptadores (hoy en el scratchpad).
+
+## Adaptadores instalados en el repo (2026-12-14)
+
+- `adapters/package.json` fija `@agentclientprotocol/claude-agent-acp` 0.117.1 y `@agentclientprotocol/codex-acp` 2.14.1. Instalar con `npm install --prefix adapters`; `adapters/node_modules` no se versiona.
+- `launch::Dirs.adapters` apunta a `adapters/node_modules/.bin`; `None` los busca en `PATH`. Grok sigue en `PATH` (habla ACP él mismo).
+- Probado sin el scratchpad en `PATH`: Claude «OK» → `/switch codex` → Codex «You asked me to remember "mango."».

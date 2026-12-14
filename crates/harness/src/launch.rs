@@ -30,6 +30,9 @@ pub struct Dirs {
     /// Where the harness keeps the agents' private homes; stable across
     /// runs so their sessions can be resumed.
     pub state: PathBuf,
+    /// Where the ACP adapters for Claude and Codex are installed (the repo's
+    /// `adapters/node_modules/.bin`). `None` looks them up on `PATH`.
+    pub adapters: Option<PathBuf>,
 }
 
 pub struct Request<'a> {
@@ -72,7 +75,7 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
                 options["disallowedTools"] = json!(CLAUDE_NATIVE_TOOLS);
             }
             LaunchSpec {
-                program: "claude-agent-acp".into(),
+                program: adapter(dirs, "claude-agent-acp"),
                 env: claude_account(profile, dirs)?,
                 session_new: json!({
                     "mcpServers": remote(),
@@ -91,7 +94,7 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
                 config["features"] = json!({"shell_tool": false, "unified_exec": false, "apply_patch_freeform": false});
             }
             LaunchSpec {
-                program: "codex-acp".into(),
+                program: adapter(dirs, "codex-acp"),
                 env: vec![
                     ("CODEX_HOME".into(), home.display().to_string()),
                     ("CODEX_CONFIG".into(), config.to_string()),
@@ -119,6 +122,14 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
             }
         }
     })
+}
+
+/// An adapter's program: in the installed dir if there is one, else on `PATH`.
+fn adapter(dirs: &Dirs, name: &str) -> String {
+    match &dirs.adapters {
+        Some(dir) => dir.join(name).display().to_string(),
+        None => name.into(),
+    }
 }
 
 /// The profile's account dir: its `home`, with `~` for the user's home, or
@@ -223,6 +234,7 @@ mod tests {
             dirs: Dirs {
                 user_home: user.path().to_path_buf(),
                 state: state.path().to_path_buf(),
+                adapters: None,
             },
             _user: user,
             _state: state,
@@ -468,5 +480,19 @@ mod tests {
                 .unwrap()
                 .contains("\"video\"")
         );
+    }
+
+    #[test]
+    fn adapters_come_from_the_installed_dir_and_grok_from_path() {
+        let mut f = fixture();
+        f.dirs.adapters = Some(PathBuf::from("/opt/adapters"));
+        let program = |agent| {
+            prepare(&Profile::of(agent), &f.dirs, &request(&f, &[], false))
+                .unwrap()
+                .program
+        };
+        assert_eq!(program(Agent::Claude), "/opt/adapters/claude-agent-acp");
+        assert_eq!(program(Agent::Codex), "/opt/adapters/codex-acp");
+        assert_eq!(program(Agent::Grok), "grok");
     }
 }

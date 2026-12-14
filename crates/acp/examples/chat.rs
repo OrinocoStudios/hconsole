@@ -32,6 +32,7 @@ fn main() {
     let dirs = Dirs {
         user_home: PathBuf::from(std::env::var("HOME").expect("HOME")),
         state: PathBuf::from(state),
+        adapters: installed_adapters(),
     };
 
     let launch_dir = cwd.clone();
@@ -93,4 +94,13 @@ fn refuse(method: &str, params: &Value) -> Result<Value, RpcError> {
         Some(o) => json!({"outcome": {"outcome": "selected", "optionId": o["optionId"]}}),
         None => json!({"outcome": {"outcome": "cancelled"}}),
     })
+}
+
+/// The adapters `npm install --prefix adapters` put in this repo, if any.
+fn installed_adapters() -> Option<PathBuf> {
+    let dir = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../adapters/node_modules/.bin"
+    ));
+    dir.is_dir().then_some(dir)
 }

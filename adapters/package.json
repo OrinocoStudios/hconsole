@@ -1,0 +1,9 @@
+{
+  "name": "orinoco-term-adapters",
+  "private": true,
+  "description": "ACP adapters the harness launches for Claude Code and Codex. Grok speaks ACP itself.",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.117.1",
+    "@agentclientprotocol/codex-acp": "2.14.1"
+  }
+}

@@ -19,6 +19,7 @@ pub struct Config {
     pub agent: AgentConfig,
     pub skills: SkillsConfig,
     pub harness: HarnessConfig,
+    pub mcps: McpsConfig,
 }
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
@@ -39,6 +40,14 @@ pub struct SkillsConfig {
 pub struct HarnessConfig {
     /// File whose text opens every session's system prompt.
     pub preamble: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpsConfig {
+    /// MCP servers (and Grok plugins) an agent may start; every other one
+    /// the user has configured stays off, saving tokens and memory.
+    pub enabled: Vec<String>,
 }
 
 impl Config {
@@ -68,6 +77,8 @@ mod tests {
             disabled = ["hyperframes", "caveman"]
             [harness]
             preamble = "/tmp/preamble.md"
+            [mcps]
+            enabled = ["obsidian"]
             "#,
         )
         .unwrap();
@@ -77,6 +88,7 @@ mod tests {
             config.harness.preamble,
             Some(PathBuf::from("/tmp/preamble.md"))
         );
+        assert_eq!(config.mcps.enabled, ["obsidian"]);
     }
 
     #[test]

@@ -30,9 +30,11 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Skill> {
 }
 
 /// `skills` without the ones named in `disabled`.
-pub fn enabled(mut skills: Vec<Skill>, disabled: &[String]) -> Vec<Skill> {
-    skills.retain(|s| !disabled.contains(&s.name));
+pub fn enabled<'a>(skills: &'a [Skill], disabled: &[String]) -> Vec<&'a Skill> {
     skills
+        .iter()
+        .filter(|s| !disabled.contains(&s.name))
+        .collect()
 }
 
 fn read_skill(dir: &Path) -> Option<Skill> {
@@ -175,11 +177,12 @@ mod tests {
             description: String::new(),
             dir: PathBuf::new(),
         };
-        let kept = enabled(
-            vec![skill("a"), skill("b"), skill("c")],
-            &["b".into(), "does-not-exist".into()],
+        let all = [skill("a"), skill("b"), skill("c")];
+        let kept = enabled(&all, &["b".into(), "does-not-exist".into()]);
+        assert_eq!(
+            kept.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["a", "c"]
         );
-        assert_eq!(names(&kept), ["a", "c"]);
-        assert_eq!(names(&enabled(vec![skill("a")], &[])), ["a"]);
+        assert_eq!(enabled(&all, &[]).len(), 3);
     }
 }

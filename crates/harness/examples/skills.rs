@@ -5,16 +5,26 @@ use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let split = args.iter().position(|a| a == "--disable").unwrap_or(args.len());
+    let split = args
+        .iter()
+        .position(|a| a == "--disable")
+        .unwrap_or(args.len());
     let roots: Vec<PathBuf> = args[..split].iter().map(PathBuf::from).collect();
     let disabled: Vec<String> = args
         .get(split + 1)
         .map(|list| list.split(',').map(str::to_owned).collect())
         .unwrap_or_default();
-    let skills = harness::skills::enabled(harness::skills::discover(&roots), &disabled);
+    let all = harness::skills::discover(&roots);
+    let skills = harness::skills::enabled(&all, &disabled);
     let preamble = harness::preamble::build("", &skills);
     println!("{} skills, preamble {} bytes", skills.len(), preamble.len());
-    for skill in skills.iter().filter(|s| s.description.is_empty() || s.description.len() < 3) {
-        println!("suspicious description: {} -> {:?}", skill.name, skill.description);
+    for skill in skills
+        .iter()
+        .filter(|s| s.description.is_empty() || s.description.len() < 3)
+    {
+        println!(
+            "suspicious description: {} -> {:?}",
+            skill.name, skill.description
+        );
     }
 }

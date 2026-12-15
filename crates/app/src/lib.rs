@@ -5,6 +5,7 @@ pub mod agent;
 pub mod editor;
 pub mod feed;
 pub mod guard;
+pub mod palette;
 pub mod setup;
 pub mod shortcuts;
 pub mod style;

@@ -1,0 +1,197 @@
+//! The command palette (⌘P): everything the window can do, found by typing
+//! a few letters of it.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    NewTab,
+    Ssh(String),
+    /// Move the agent session to this profile.
+    Profile(String),
+    NewSession,
+    ToggleAgent,
+    ToggleMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub label: String,
+    pub action: Action,
+}
+
+/// The palette's items: fixed actions, one per SSH host and one per profile.
+pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
+    let item = |label: String, action| Item { label, action };
+    let mut items = vec![
+        item("Nueva pestaña local".into(), Action::NewTab),
+        item("Nueva sesión de agente".into(), Action::NewSession),
+        item(
+            "Cambiar editor: terminal / agente".into(),
+            Action::ToggleMode,
+        ),
+        item(
+            "Mostrar u ocultar tarjetas del agente".into(),
+            Action::ToggleAgent,
+        ),
+    ];
+    items.extend(hosts.iter().map(|h| ssh(h)));
+    items.extend(
+        profiles
+            .iter()
+            .map(|p| item(format!("Agente: cambiar a {p}"), Action::Profile(p.clone()))),
+    );
+    items
+}
+
+fn ssh(host: &str) -> Item {
+    Item {
+        label: format!("SSH: {host}"),
+        action: Action::Ssh(host.into()),
+    }
+}
+
+/// The items `query` matches, best first. `ssh <host>` also offers a host
+/// that is not in `~/.ssh/config`.
+pub fn search(items: &[Item], query: &str) -> Vec<Item> {
+    let query = query.trim().to_lowercase();
+    let mut found: Vec<(usize, &Item)> = items
+        .iter()
+        .filter_map(|item| rank(&item.label.to_lowercase(), &query).map(|r| (r, item)))
+        .collect();
+    found.sort_by_key(|(rank, _)| *rank);
+    let mut found: Vec<Item> = found.into_iter().map(|(_, item)| item.clone()).collect();
+    if let Some(host) = query.strip_prefix("ssh ").map(str::trim)
+        && !host.is_empty()
+        && !host.contains(char::is_whitespace)
+        && !items.iter().any(|i| i.action == Action::Ssh(host.into()))
+    {
+        found.insert(0, ssh(host));
+    }
+    found
+}
+
+/// 0 when `label` contains `query` whole, 1 when it has the query's
+/// letters in order, `None` otherwise.
+fn rank(label: &str, query: &str) -> Option<usize> {
+    if label.contains(query) {
+        return Some(0);
+    }
+    let mut letters = label.chars();
+    query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|c| letters.any(|l| l == c))
+        .then_some(1)
+}
+
+/// The concrete hosts in an ssh config: `Host` names without wildcards or
+/// negations, in file order, once each.
+pub fn ssh_hosts(config: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for line in config.lines() {
+        let mut words = line.split_whitespace();
+        if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("host")) {
+            continue;
+        }
+        for host in words {
+            let pattern = host.contains(['*', '?']) || host.starts_with('!');
+            if !pattern && !hosts.iter().any(|h| h == host) {
+                hosts.push(host.into());
+            }
+        }
+    }
+    hosts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    fn all() -> Vec<Item> {
+        items(
+            &["homelab".into(), "vps".into()],
+            &["claude".into(), "codex".into()],
+        )
+    }
+
+    #[test]
+    fn every_host_and_profile_gets_an_item() {
+        let items = all();
+        assert!(items.contains(&Item {
+            label: "SSH: homelab".into(),
+            action: Action::Ssh("homelab".into())
+        }));
+        assert!(items.contains(&Item {
+            label: "SSH: vps".into(),
+            action: Action::Ssh("vps".into())
+        }));
+        assert!(items.contains(&Item {
+            label: "Agente: cambiar a codex".into(),
+            action: Action::Profile("codex".into())
+        }));
+        assert!(items.iter().any(|i| i.action == Action::NewTab));
+        assert!(items.iter().any(|i| i.action == Action::NewSession));
+    }
+
+    #[test]
+    fn an_empty_query_lists_everything_in_order() {
+        assert_eq!(search(&all(), ""), all());
+    }
+
+    #[test]
+    fn letters_match_in_order_ignoring_case_and_gaps() {
+        assert_eq!(labels(&search(&all(), "sshhml")), ["SSH: homelab"]);
+        assert_eq!(
+            labels(&search(&all(), "CODEX")),
+            ["Agente: cambiar a codex"]
+        );
+    }
+
+    #[test]
+    fn a_whole_word_ranks_above_scattered_letters() {
+        // "vps" is in "SSH: vps"; its letters are also scattered elsewhere.
+        let found = search(&all(), "vps");
+        assert_eq!(found[0].label, "SSH: vps");
+    }
+
+    #[test]
+    fn nothing_matches_nonsense() {
+        assert!(search(&all(), "zzz").is_empty());
+    }
+
+    #[test]
+    fn ssh_and_a_new_host_offers_that_host() {
+        let found = search(&all(), "ssh pi4");
+        assert_eq!(
+            found[0],
+            Item {
+                label: "SSH: pi4".into(),
+                action: Action::Ssh("pi4".into())
+            }
+        );
+    }
+
+    #[test]
+    fn ssh_and_a_known_host_does_not_offer_it_twice() {
+        let found = search(&all(), "ssh homelab");
+        assert_eq!(labels(&found), ["SSH: homelab"]);
+    }
+
+    #[test]
+    fn hosts_come_from_host_lines_without_patterns() {
+        let config = "\
+Host homelab
+  HostName 192.168.1.10
+host vps obsidian-host
+Host *
+  ServerAliveInterval 30
+Host *.internal !bastion web?
+Match host foo
+Host homelab
+";
+        assert_eq!(ssh_hosts(config), ["homelab", "vps", "obsidian-host"]);
+    }
+}

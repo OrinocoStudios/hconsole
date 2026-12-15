@@ -10,6 +10,7 @@ use app::agent::{self, Ask, Command, Note, Reply, Settings};
 use app::editor::{self, Mode, Submit};
 use app::feed::{Entry, Feed};
 use app::guard::guard;
+use app::palette::{self, Action, Item};
 use app::setup::{Target, host_session_vars, load_config, tab_command};
 use app::shortcuts::{MASKED, Shortcut, shortcut};
 use app::style;
@@ -18,12 +19,14 @@ use harness::launch::{Dirs, Remote, installed_adapters};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use iced::keyboard::Modifiers;
 use iced::widget::{
-    Id, button, column, container, markdown, operation, row, scrollable, space, text, text_input,
+    Id, button, center, column, container, markdown, mouse_area, opaque, operation, row,
+    scrollable, space, stack, text, text_input,
 };
 use iced::{Color, Element, Length, Size, Subscription, Task, window};
 use iced_term::bindings::{Binding, BindingAction, InputKind};
 
 const EDITOR: &str = "editor";
+const PALETTE: &str = "palette";
 
 fn main() -> iced::Result {
     for name in host_session_vars(std::env::vars().map(|(name, _)| name)) {
@@ -55,7 +58,6 @@ struct App {
     /// The terminal area's size, as the view last reported it.
     term_size: Option<iced::Size>,
     next_id: u64,
-    host: String,
     feed: Feed,
     prompt: String,
     /// Where agent threads send their notes, tagged with their generation.
@@ -70,6 +72,13 @@ struct App {
     /// Whether the agent's cards are shown under the terminal.
     show_agent: bool,
     markdown: markdown::Settings,
+    palette: Option<Palette>,
+}
+
+/// The open command palette: what is typed and what it can run.
+struct Palette {
+    query: String,
+    items: Vec<Item>,
 }
 
 /// A running agent session and what it is pinned to.
@@ -85,8 +94,6 @@ enum Message {
     Terminal(iced_term::Event),
     Select(usize),
     NewLocal,
-    Host(String),
-    NewSsh,
     Prompt(String),
     Send,
     NewSession,
@@ -95,6 +102,10 @@ enum Message {
     Shortcut(Shortcut),
     ToggleMode,
     Link(markdown::Uri),
+    Query(String),
+    Run(Action),
+    RunFirst,
+    ClosePalette,
 }
 
 impl App {
@@ -115,7 +126,6 @@ impl App {
             current: 0,
             term_size: None,
             next_id: 0,
-            host: String::new(),
             feed,
             prompt: String::new(),
             notify,
@@ -126,6 +136,7 @@ impl App {
             mode: Mode::default(),
             show_agent: false,
             markdown: style::reply(),
+            palette: None,
         };
         app.open(Target::Local);
         let notes = Task::run(notes, |(generation, note)| Message::Agent(generation, note));
@@ -206,22 +217,9 @@ impl App {
             }
             Message::Select(at) => self.select(at),
             Message::NewLocal => self.open(Target::Local),
-            Message::Host(host) => self.host = host,
-            Message::NewSsh => {
-                let host = self.host.trim().to_owned();
-                if !host.is_empty() {
-                    self.open(Target::Ssh(host));
-                    self.host.clear();
-                }
-            }
             Message::Prompt(prompt) => self.prompt = prompt,
             Message::Send => self.send(),
-            Message::NewSession => {
-                self.session = None;
-                self.asking.clear();
-                self.busy = false;
-                self.feed.notice("new session");
-            }
+            Message::NewSession => self.new_session(),
             Message::Agent(generation, note) => {
                 if generation == self.generation {
                     self.on_note(note);
@@ -240,8 +238,74 @@ impl App {
                 }
             }
             Message::Shortcut(key) => return self.on_shortcut(key),
+            Message::Query(query) => {
+                if let Some(palette) = &mut self.palette {
+                    palette.query = query;
+                }
+            }
+            Message::RunFirst => {
+                let first = self
+                    .palette
+                    .as_ref()
+                    .and_then(|p| palette::search(&p.items, &p.query).into_iter().next());
+                if let Some(item) = first {
+                    return self.run(item.action);
+                }
+            }
+            Message::Run(action) => return self.run(action),
+            Message::ClosePalette => return self.close_palette(),
         }
         Task::none()
+    }
+
+    fn new_session(&mut self) {
+        self.session = None;
+        self.asking.clear();
+        self.busy = false;
+        self.feed.notice("nueva sesión");
+    }
+
+    fn open_palette(&mut self) -> Task<Message> {
+        let hosts = std::fs::read_to_string(self.home.join(".ssh/config"))
+            .map(|config| palette::ssh_hosts(&config))
+            .unwrap_or_default();
+        let profiles: Vec<String> = self
+            .config
+            .ordered_profiles()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        self.palette = Some(Palette {
+            query: String::new(),
+            items: palette::items(&hosts, &profiles),
+        });
+        operation::focus(Id::new(PALETTE))
+    }
+
+    fn close_palette(&mut self) -> Task<Message> {
+        self.palette = None;
+        operation::focus(Id::new(EDITOR))
+    }
+
+    fn run(&mut self, action: Action) -> Task<Message> {
+        let focus = self.close_palette();
+        match action {
+            Action::NewTab => self.open(Target::Local),
+            Action::Ssh(host) => self.open(Target::Ssh(host)),
+            Action::Profile(profile) => {
+                if self.busy {
+                    self.feed
+                        .notice("el agente está ocupado: cambia cuando termine");
+                } else {
+                    self.feed.user(&format!("/cambiar {profile}"));
+                    self.ask(Command::Switch(profile));
+                }
+            }
+            Action::NewSession => self.new_session(),
+            Action::ToggleAgent => self.show_agent = !self.show_agent,
+            Action::ToggleMode => self.mode = self.mode.toggled(),
+        }
+        focus
     }
 
     fn toggle_mode(&mut self) -> Task<Message> {
@@ -264,7 +328,10 @@ impl App {
             }
             Shortcut::ToggleAgent => self.show_agent = !self.show_agent,
             Shortcut::Tab(at) if at < self.tabs.len() => self.select(at),
-            Shortcut::Tab(_) | Shortcut::Palette | Shortcut::Escape => {}
+            Shortcut::Palette if self.palette.is_some() => return self.close_palette(),
+            Shortcut::Palette => return self.open_palette(),
+            Shortcut::Escape if self.palette.is_some() => return self.close_palette(),
+            Shortcut::Tab(_) | Shortcut::Escape => {}
         }
         Task::none()
     }
@@ -293,6 +360,11 @@ impl App {
                 Command::Switch(profile)
             }
         };
+        self.ask(command);
+    }
+
+    /// Sends `command` to the agent session, starting one if needed.
+    fn ask(&mut self, command: Command) {
         self.busy = true;
         self.show_agent = true;
         let _ = self.session().commands.send(command);
@@ -382,7 +454,62 @@ impl App {
         if self.show_agent {
             body = body.push(self.agent());
         }
-        body.push(self.editor()).into()
+        let body = body.push(self.editor());
+        match &self.palette {
+            Some(palette) => stack![body, self.palette_view(palette)].into(),
+            None => body.into(),
+        }
+    }
+
+    fn palette_view<'a>(&'a self, palette: &'a Palette) -> Element<'a, Message> {
+        let input = text_input("busca una acción, o ssh <host>", &palette.query)
+            .id(Id::new(PALETTE))
+            .on_input(Message::Query)
+            .on_submit(Message::RunFirst)
+            .size(15)
+            .padding([8, 4])
+            .style(style::bare_input);
+        let found = palette::search(&palette.items, &palette.query);
+        let rows = column(found.into_iter().take(8).enumerate().map(|(at, item)| {
+            let color = if at == 0 { style::TEXT } else { style::MUTED };
+            button(text(item.label).size(13).color(color))
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(style::ghost(color))
+                .on_press(Message::Run(item.action))
+                .into()
+        }))
+        .spacing(2);
+        let card = container(
+            column![
+                guard(input),
+                rows,
+                text("↩ ejecuta la primera   esc cierra")
+                    .size(11)
+                    .color(style::MUTED),
+            ]
+            .spacing(8),
+        )
+        .padding(12)
+        .width(560)
+        .style(style::card(style::LINE));
+        let backdrop = mouse_area(
+            center(opaque(card))
+                .padding(iced::Padding::default().top(90))
+                .align_y(iced::Alignment::Start)
+                .style(|_| container::Style {
+                    background: Some(
+                        Color {
+                            a: 0.45,
+                            ..Color::BLACK
+                        }
+                        .into(),
+                    ),
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::ClosePalette);
+        opaque(backdrop)
     }
 
     fn tab_bar(&self) -> Element<'_, Message> {
@@ -412,14 +539,7 @@ impl App {
                     .on_press(Message::NewLocal),
             )
             .push(space::horizontal())
-            .push(
-                text_input("ssh host…", &self.host)
-                    .on_input(Message::Host)
-                    .on_submit(Message::NewSsh)
-                    .size(12)
-                    .padding([4, 8])
-                    .width(150),
-            );
+            .push(text("⌘P acciones · ssh").size(11).color(style::MUTED));
         container(bar.padding([6, 10]))
             .width(Length::Fill)
             .style(style::bar)
@@ -523,9 +643,11 @@ impl App {
         let line = row![chip, guard(input), status]
             .spacing(8)
             .align_y(iced::Alignment::Center);
-        let keys = text("⌘I terminal/agente   ⌘T pestaña   ⌘1-9 ir   ⌘J tarjetas   ⌘W cerrar")
-            .size(11)
-            .color(style::MUTED);
+        let keys = text(
+            "⌘I terminal/agente   ⌘P acciones   ⌘T pestaña   ⌘1-9 ir   ⌘J tarjetas   ⌘W cerrar",
+        )
+        .size(11)
+        .color(style::MUTED);
         column![
             container(line)
                 .padding([4, 8])

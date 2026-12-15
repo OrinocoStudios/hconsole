@@ -15,7 +15,7 @@ config = { path = "../config" }
 harness = { path = "../harness" }
 serde_json.workspace = true
 iced = { version = "0.14", features = ["advanced", "markdown"] }
-iced_term = "0.8.0"
+iced_term = { path = "../term" }
 open = "5"
 
 [dev-dependencies]

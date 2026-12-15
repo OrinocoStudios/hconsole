@@ -1,0 +1,22 @@
+# Vendored from iced_term 0.8.0 (MIT, see LICENSE) so the PTY reader can
+# see shell marks (OSC 133) before alacritty drops them. Local changes:
+# src/blocks.rs (ours) and the reader wrapper in src/backend.rs.
+[package]
+name = "iced_term"
+version = "0.8.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+alacritty_terminal = "0.25.1"
+anyhow = "1.0.102"
+iced = { version = "0.14.0", features = ["canvas", "lazy", "advanced"] }
+iced_core = "0.14.0"
+iced_graphics = { version = "0.14.0", default-features = false }
+open = "5.3.3"
+tokio = { version = "1.50.0", features = ["full"] }
+
+[lints.clippy]
+# Upstream test style, left as vendored.
+field_reassign_with_default = "allow"

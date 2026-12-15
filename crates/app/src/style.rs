@@ -1,7 +1,7 @@
 //! The look of the window: one dark palette shared by the iced widgets and
 //! the terminal, plus the few container and button styles the view uses.
 
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, markdown, text_input};
 use iced::{Background, Border, Color, Font, Theme, color};
 
 pub const BG: Color = color!(0x111317);
@@ -147,4 +147,30 @@ pub fn bare_input(_: &Theme, _: text_input::Status) -> text_input::Style {
         value: TEXT,
         selection: Color { a: 0.35, ..ACCENT },
     }
+}
+
+/// How agent replies are drawn: the window's text size and colours, code in
+/// the terminal's font.
+pub fn reply() -> markdown::Settings {
+    let mut settings = markdown::Settings::with_text_size(
+        14,
+        markdown::Style {
+            font: Font::default(),
+            inline_code_highlight: markdown::Highlight {
+                background: Background::Color(RAISED),
+                border: border(LINE, 4.0),
+            },
+            inline_code_padding: iced::Padding::from([0, 3]),
+            inline_code_color: TEXT,
+            inline_code_font: MONO,
+            code_block_font: MONO,
+            link_color: ACCENT,
+        },
+    );
+    settings.h1_size = 18.0.into();
+    settings.h2_size = 16.0.into();
+    settings.h3_size = 15.0.into();
+    settings.h4_size = 14.0.into();
+    settings.code_size = 13.0.into();
+    settings
 }

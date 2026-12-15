@@ -2,18 +2,52 @@
 //! its tool calls and notices about relays, built from driver events.
 
 use acp::driver::Event;
+use iced::widget::markdown;
 use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Entry {
     User(String),
-    Agent(String),
+    Agent(Reply),
     Tool {
         id: String,
         title: String,
         status: String,
     },
     Notice(String),
+}
+
+/// An agent reply: its text, and the same text parsed as markdown as it
+/// streams in, so drawing it does not parse it again every frame.
+#[derive(Debug, Default)]
+pub struct Reply {
+    pub text: String,
+    markdown: markdown::Content,
+}
+
+impl Reply {
+    pub fn push_str(&mut self, chunk: &str) {
+        self.text.push_str(chunk);
+        self.markdown.push_str(chunk);
+    }
+
+    pub fn items(&self) -> &[markdown::Item] {
+        self.markdown.items()
+    }
+}
+
+impl From<&str> for Reply {
+    fn from(text: &str) -> Self {
+        let mut reply = Reply::default();
+        reply.push_str(text);
+        reply
+    }
+}
+
+impl PartialEq for Reply {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
 }
 
 #[derive(Debug, Default)]
@@ -98,6 +132,21 @@ mod tests {
         update(
             json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
         )
+    }
+
+    #[test]
+    fn a_streamed_reply_parses_its_markdown_as_it_grows() {
+        let mut feed = Feed::default();
+        for part in ["Uno.\n", "\nDos **neg", "rita**.\n\n- a\n- b"] {
+            feed.apply(&chunk(part));
+        }
+        let Entry::Agent(reply) = &feed.entries[0] else {
+            panic!("not a reply: {:?}", feed.entries[0]);
+        };
+        let whole = iced::widget::markdown::Content::parse(&reply.text);
+        assert_eq!(reply.text, "Uno.\n\nDos **negrita**.\n\n- a\n- b");
+        assert_eq!(reply.items().len(), whole.items().len());
+        assert_eq!(reply.items().len(), 3);
     }
 
     #[test]

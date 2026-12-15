@@ -18,7 +18,7 @@ use harness::launch::{Dirs, Remote, installed_adapters};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use iced::keyboard::Modifiers;
 use iced::widget::{
-    Id, button, column, container, operation, row, scrollable, space, text, text_input,
+    Id, button, column, container, markdown, operation, row, scrollable, space, text, text_input,
 };
 use iced::{Color, Element, Length, Size, Subscription, Task, window};
 use iced_term::bindings::{Binding, BindingAction, InputKind};
@@ -69,6 +69,7 @@ struct App {
     mode: Mode,
     /// Whether the agent's cards are shown under the terminal.
     show_agent: bool,
+    markdown: markdown::Settings,
 }
 
 /// A running agent session and what it is pinned to.
@@ -93,6 +94,7 @@ enum Message {
     Answer(Option<String>),
     Shortcut(Shortcut),
     ToggleMode,
+    Link(markdown::Uri),
 }
 
 impl App {
@@ -123,6 +125,7 @@ impl App {
             busy: false,
             mode: Mode::default(),
             show_agent: false,
+            markdown: style::reply(),
         };
         app.open(Target::Local);
         let notes = Task::run(notes, |(generation, note)| Message::Agent(generation, note));
@@ -230,6 +233,12 @@ impl App {
                 }
             }
             Message::ToggleMode => return self.toggle_mode(),
+            Message::Link(uri) => {
+                // Only web links: a reply must not open local files or apps.
+                if uri.starts_with("https://") || uri.starts_with("http://") {
+                    let _ = std::process::Command::new("open").arg(uri).spawn();
+                }
+            }
             Message::Shortcut(key) => return self.on_shortcut(key),
         }
         Task::none()
@@ -446,7 +455,7 @@ impl App {
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center);
-        let cards = column(self.feed.entries.iter().map(card))
+        let cards = column(self.feed.entries.iter().map(|e| card(e, self.markdown)))
             .spacing(8)
             .padding([4, 2]);
         let mut area = column![
@@ -544,14 +553,14 @@ impl App {
     }
 }
 
-fn card(entry: &Entry) -> Element<'_, Message> {
+fn card(entry: &Entry, md: markdown::Settings) -> Element<'_, Message> {
     match entry {
         Entry::User(t) => container(text(t).size(14))
             .padding([8, 12])
             .width(Length::Fill)
             .style(style::card(style::LINE))
             .into(),
-        Entry::Agent(t) => container(text(t).size(14))
+        Entry::Agent(reply) => container(markdown::view(reply.items(), md).map(Message::Link))
             .padding([4, 12])
             .width(Length::Fill)
             .into(),

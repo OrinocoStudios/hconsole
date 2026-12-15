@@ -14,7 +14,7 @@ acp = { path = "../acp" }
 config = { path = "../config" }
 harness = { path = "../harness" }
 serde_json.workspace = true
-iced = "0.14"
+iced = { version = "0.14", features = ["advanced", "markdown"] }
 iced_term = "0.8.0"
 
 [dev-dependencies]

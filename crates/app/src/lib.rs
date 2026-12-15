@@ -2,5 +2,9 @@
 //! Claude, Codex or Grok with the user's own logins, through the harness.
 
 pub mod agent;
+pub mod editor;
 pub mod feed;
+pub mod guard;
 pub mod setup;
+pub mod shortcuts;
+pub mod style;

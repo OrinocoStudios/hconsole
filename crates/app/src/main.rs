@@ -23,7 +23,7 @@ use iced::widget::{
     rich_text, row, scrollable, space, span, stack, text, text_input,
 };
 use iced::{Color, Element, Length, Size, Subscription, Task, window};
-use iced_term::blocks::{Ansi, Block, NamedColor, Run};
+use iced_term::blocks::{Ansi, Block, NamedColor, Phase, Run};
 
 const EDITOR: &str = "editor";
 const PALETTE: &str = "palette";
@@ -60,6 +60,10 @@ struct Tab {
     /// Blocks finished so far, dropped ones included: redraws the cards
     /// only when it changes.
     finished: u64,
+    /// At the prompt the live terminal hides and the editor takes input.
+    phase: Phase,
+    /// The shell's working directory, shown in the editor.
+    cwd: Option<String>,
 }
 
 struct App {
@@ -111,8 +115,10 @@ struct Session {
 enum Message {
     Terminal(iced_term::Event),
     Prompt(String),
-    /// A click on the block cards: typing goes back to the terminal.
+    /// A click on the block cards: typing goes back to the terminal, or to
+    /// the editor when the shell is at its prompt.
     FocusTerminal,
+    FocusEditor,
     Send,
     Agent(u64, Note),
     Answer(Option<String>),
@@ -191,6 +197,8 @@ impl App {
                     term,
                     blocks: Vec::new(),
                     finished: 0,
+                    phase: Phase::Unknown,
+                    cwd: None,
                 });
                 self.select(self.tabs.len() - 1);
             }
@@ -226,11 +234,23 @@ impl App {
                 tab.blocks.extend(new);
                 let excess = tab.blocks.len().saturating_sub(MAX_BLOCKS);
                 tab.blocks.drain(..excess);
+                tab.cwd = tab.term.cwd().or(tab.cwd.take());
+                let was = std::mem::replace(&mut tab.phase, tab.term.phase());
                 if let iced_term::actions::Action::Shutdown = action {
                     return self.close_tab(at);
                 }
+                let tab = &self.tabs[at];
+                if at == self.current && tab.phase != was {
+                    // Typing follows the shell: the editor at the prompt,
+                    // the terminal while a command runs (Ctrl-C, passwords).
+                    return match tab.phase {
+                        Phase::Running => operation::focus(tab.term.widget_id().clone()),
+                        Phase::Prompt | Phase::Unknown => operation::focus(Id::new(EDITOR)),
+                    };
+                }
             }
             Message::Prompt(prompt) => self.prompt = prompt,
+            Message::FocusEditor => return operation::focus(Id::new(EDITOR)),
             Message::FocusTerminal => {
                 if let Some(tab) = self.tabs.get(self.current) {
                     return operation::focus(tab.term.widget_id().clone());
@@ -461,7 +481,10 @@ impl App {
             None => text("no tabs").into(),
         };
         let mut body = column![self.tab_bar()];
-        let tab = self.tabs.get(self.current).filter(|t| !t.blocks.is_empty());
+        let current = self.tabs.get(self.current);
+        // At the prompt the editor is the input: the live terminal hides.
+        let at_prompt = current.is_some_and(|t| t.phase == Phase::Prompt);
+        let tab = current.filter(|t| !t.blocks.is_empty());
         if let Some(tab) = tab {
             // Rebuilt only when a block finishes, not on every terminal tick.
             let cards = lazy((tab.term.id, tab.finished), |_| {
@@ -475,18 +498,27 @@ impl App {
                         .padding([6, 10])
                         .height(Length::FillPortion(3)),
                 )
-                .on_press(Message::FocusTerminal)
+                .on_press(if at_prompt {
+                    Message::FocusEditor
+                } else {
+                    Message::FocusTerminal
+                })
                 .interaction(iced::mouse::Interaction::Idle),
             );
         }
-        // The live terminal: the current prompt, or the command running now.
-        let share = if tab.is_none() { 3 } else { 2 };
-        body = body.push(
-            container(term)
-                .padding([6, 10])
-                .width(Length::Fill)
-                .height(Length::FillPortion(share)),
-        );
+        // The live terminal: the command running now, or a shell without
+        // marks (ssh, bash) as a plain terminal.
+        if !at_prompt {
+            let share = if tab.is_none() { 3 } else { 2 };
+            body = body.push(
+                container(term)
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .height(Length::FillPortion(share)),
+            );
+        } else if tab.is_none() {
+            body = body.push(space::vertical());
+        }
         // A pending permission request shows even if the user hid the cards.
         if self.show_agent || !self.asking.is_empty() {
             body = body.push(self.agent());
@@ -666,7 +698,10 @@ impl App {
         let place = self
             .tabs
             .get(self.current)
-            .map_or(String::new(), |t| t.target.to_string());
+            .map_or(String::new(), |t| match &t.cwd {
+                Some(cwd) => tilde(cwd, &self.home),
+                None => t.target.to_string(),
+            });
         let status = text(place).size(12).color(style::MUTED);
         let line = row![chip, input, status]
             .spacing(8)
@@ -808,6 +843,15 @@ fn block_card(block: &Block) -> Element<'static, Message> {
         .width(Length::Fill)
         .style(style::card(edge))
         .into()
+}
+
+/// `path` with the home folder written as `~`.
+fn tilde(path: &str, home: &std::path::Path) -> String {
+    match std::path::Path::new(path).strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.into(),
+    }
 }
 
 /// A binary built next to this one.

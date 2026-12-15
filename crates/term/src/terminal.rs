@@ -62,6 +62,16 @@ impl Terminal {
         self.backend.take_blocks()
     }
 
+    /// Whether the shell is at its prompt or running a command.
+    pub fn phase(&self) -> crate::blocks::Phase {
+        self.backend.phase()
+    }
+
+    /// The shell's working directory, once it reported one.
+    pub fn cwd(&self) -> Option<String> {
+        self.backend.cwd()
+    }
+
     pub fn widget_id(&self) -> &iced::widget::Id {
         &self.widget_id
     }

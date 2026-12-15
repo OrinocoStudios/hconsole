@@ -34,9 +34,33 @@ pub enum Mark {
     Command(String),
     /// `D;<exit>`: the command ended, with its exit code if the shell gave one.
     Done(Option<i32>),
+    /// OSC 7 `file://<host><path>`: the shell's working directory.
+    Cwd(String),
 }
 
-const PREFIX: &[u8] = b"133;";
+/// Where the shell is, as its marks tell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Phase {
+    /// No marks yet: a shell without hooks (ssh, bash) or still starting.
+    #[default]
+    Unknown,
+    /// At its prompt, waiting for a command.
+    Prompt,
+    /// Running a command.
+    Running,
+}
+
+/// What the PTY thread hands the app.
+#[derive(Debug, Default)]
+pub struct Shared {
+    /// Commands finished since the app last took them.
+    pub blocks: Vec<Block>,
+    pub phase: Phase,
+    pub cwd: Option<String>,
+}
+
+/// The OSC bodies we read: shell marks and the working directory.
+const PREFIXES: [&[u8]; 2] = [b"133;", b"7;file://"];
 /// Longer OSC bodies are not ours (a command line is far shorter).
 const MAX_OSC: usize = 4096;
 
@@ -73,7 +97,9 @@ impl Scanner {
                 (State::Osc(mut body), byte) => {
                     body.push(byte);
                     // Drop out early from OSCs that are not ours.
-                    let ours = body.starts_with(PREFIX) || PREFIX.starts_with(&body);
+                    let ours = PREFIXES
+                        .iter()
+                        .any(|p| body.starts_with(p) || p.starts_with(&body));
                     if ours && body.len() <= MAX_OSC {
                         State::Osc(body)
                     } else {
@@ -90,7 +116,12 @@ impl Scanner {
 
 /// The mark an OSC body stands for, if it is one of ours.
 fn parse(body: &[u8]) -> Option<Mark> {
-    let rest = body.strip_prefix(PREFIX)?;
+    if let Some(url) = body.strip_prefix(PREFIXES[1]) {
+        // `file://<host><path>`: the path starts at the first slash.
+        let path = &url[url.iter().position(|&b| b == b'/')?..];
+        return Some(Mark::Cwd(percent_decode(path)));
+    }
+    let rest = body.strip_prefix(PREFIXES[0])?;
     let (kind, payload) = match rest.split_first()? {
         (kind, []) => (*kind, None),
         (kind, [b';', payload @ ..]) => (*kind, Some(payload)),
@@ -105,6 +136,28 @@ fn parse(body: &[u8]) -> Option<Mark> {
         )),
         _ => None,
     }
+}
+
+/// `%XX` escapes decoded; anything malformed is kept as it is.
+fn percent_decode(text: &[u8]) -> String {
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let hex = text
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
+        match (text[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A run of text that shares one style.
@@ -131,6 +184,10 @@ pub struct Recorded {
     pub finished: Vec<Block>,
     /// Offset just past the last prompt mark in the chunk.
     pub prompt_at: Option<usize>,
+    /// The phase the chunk left the shell in, if it changed.
+    pub phase: Option<Phase>,
+    /// The last working directory the chunk reported.
+    pub cwd: Option<String>,
 }
 
 /// Turns the PTY's output into blocks.
@@ -154,7 +211,9 @@ impl Recorder {
             }
             start = end;
             match mark {
+                Mark::Cwd(path) => recorded.cwd = Some(path),
                 Mark::Prompt => {
+                    recorded.phase = Some(Phase::Prompt);
                     if std::mem::take(&mut self.finished_since_prompt) {
                         recorded.prompt_at = Some(end);
                     }
@@ -165,6 +224,7 @@ impl Recorder {
                         .finished
                         .extend(self.running.take().map(|r| r.finish(None)));
                     self.running = Some(Running::new(command));
+                    recorded.phase = Some(Phase::Running);
                 }
                 Mark::Done(exit) => {
                     if let Some(running) = self.running.take() {
@@ -290,13 +350,13 @@ fn trim_end(mut line: Vec<Run>) -> Vec<Run> {
 pub struct Observer<R> {
     inner: R,
     recorder: Recorder,
-    blocks: Arc<Mutex<Vec<Block>>>,
+    blocks: Arc<Mutex<Shared>>,
     /// Bytes already recorded that did not fit the last read.
     carry: Vec<u8>,
 }
 
 impl<R> Observer<R> {
-    pub fn new(inner: R, blocks: Arc<Mutex<Vec<Block>>>) -> Self {
+    pub fn new(inner: R, blocks: Arc<Mutex<Shared>>) -> Self {
         Self {
             inner,
             recorder: Recorder::default(),
@@ -322,9 +382,13 @@ impl<R: Read> Read for Observer<R> {
         };
         let read = self.inner.read(&mut buf[..room])?;
         let recorded = self.recorder.feed(&buf[..read]);
-        if !recorded.finished.is_empty() {
-            let mut blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
-            blocks.extend(recorded.finished);
+        let changed =
+            !recorded.finished.is_empty() || recorded.phase.is_some() || recorded.cwd.is_some();
+        if changed {
+            let mut shared = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+            shared.blocks.extend(recorded.finished);
+            shared.phase = recorded.phase.unwrap_or(shared.phase);
+            shared.cwd = recorded.cwd.or(shared.cwd.take());
         }
         let Some(at) = recorded.prompt_at else {
             return Ok(read);
@@ -358,10 +422,10 @@ mod marked {
     use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
     use polling::{Event, PollMode, Poller};
 
-    use super::{Block, MarkedPty, Observer};
+    use super::{MarkedPty, Observer, Shared};
 
     impl MarkedPty {
-        pub(crate) fn new(pty: Pty, blocks: Arc<Mutex<Vec<Block>>>) -> io::Result<Self> {
+        pub(crate) fn new(pty: Pty, blocks: Arc<Mutex<Shared>>) -> io::Result<Self> {
             // A second handle on the same PTY: reads go through the observer.
             let reader = Observer::new(pty.file().try_clone()?, blocks);
             Ok(Self { pty, reader })
@@ -467,6 +531,12 @@ mod tests {
     }
 
     #[test]
+    fn scanner_reads_the_working_directory() {
+        let marks = Scanner::default().feed(b"\x1b]7;file://mac/Users/me/My%20Dir\x07");
+        assert_eq!(marks, vec![(33, Mark::Cwd("/Users/me/My Dir".into()))]);
+    }
+
+    #[test]
     fn scanner_reads_marks_without_payload() {
         let marks = Scanner::default().feed(b"\x1b]133;C\x07\x1b]133;D\x07");
         assert_eq!(
@@ -500,6 +570,21 @@ mod tests {
         recorder.feed(b"\x1b]133;C;true\x07\x1b]133;D;0\x07");
         assert_eq!(recorder.feed(A).prompt_at, Some(A.len()));
         assert_eq!(recorder.feed(A).prompt_at, None);
+    }
+
+    #[test]
+    fn marks_move_the_shell_between_prompt_and_running() {
+        let mut recorder = Recorder::default();
+        assert_eq!(recorder.feed(b"motd\r\n").phase, None);
+        assert_eq!(recorder.feed(A).phase, Some(Phase::Prompt));
+        assert_eq!(
+            recorder.feed(b"\x1b]133;C;vim\x07").phase,
+            Some(Phase::Running)
+        );
+        assert_eq!(
+            recorder.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07").phase,
+            Some(Phase::Prompt)
+        );
     }
 
     #[test]
@@ -616,7 +701,7 @@ mod tests {
 
     #[test]
     fn the_observer_clears_the_screen_right_after_a_prompt_mark() {
-        let blocks = Arc::new(Mutex::new(Vec::new()));
+        let blocks = Arc::new(Mutex::new(Shared::default()));
         let chunk = [RAN, A, b"$ "].concat();
         let mut observer = Observer::new(Chunks(vec![chunk]), blocks);
         let expected = [RAN, A, CLEAR, b"$ "].concat();
@@ -625,23 +710,34 @@ mod tests {
 
     #[test]
     fn the_observer_passes_output_through_unchanged() {
-        let blocks = Arc::new(Mutex::new(Vec::new()));
+        let blocks = Arc::new(Mutex::new(Shared::default()));
         let chunks = vec![b"\x1b]0;t\x07hola".to_vec(), b"\r\n".to_vec()];
         let mut observer = Observer::new(Chunks(chunks), blocks.clone());
         assert_eq!(read_all(&mut observer), b"\x1b]0;t\x07hola\r\n");
-        assert!(blocks.lock().unwrap().is_empty());
+        assert!(blocks.lock().unwrap().blocks.is_empty());
+    }
+
+    #[test]
+    fn the_observer_shares_the_phase_and_directory() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let chunk = b"\x1b]7;file://h/tmp\x07\x1b]133;A\x07".to_vec();
+        let mut observer = Observer::new(Chunks(vec![chunk]), shared.clone());
+        read_all(&mut observer);
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.phase, Phase::Prompt);
+        assert_eq!(shared.cwd.as_deref(), Some("/tmp"));
     }
 
     #[test]
     fn the_observer_hands_finished_blocks_over() {
-        let blocks = Arc::new(Mutex::new(Vec::new()));
+        let blocks = Arc::new(Mutex::new(Shared::default()));
         let chunks = vec![
             b"\x1b]133;C;false\x07".to_vec(),
             b"\x1b]133;D;1\x07".to_vec(),
         ];
         let mut observer = Observer::new(Chunks(chunks), blocks.clone());
         read_all(&mut observer);
-        let blocks = blocks.lock().unwrap();
+        let blocks = &blocks.lock().unwrap().blocks;
         assert_eq!(blocks.len(), 1);
         assert_eq!(
             (blocks[0].command.as_str(), blocks[0].exit),
@@ -651,7 +747,7 @@ mod tests {
 
     #[test]
     fn the_observer_leaves_room_for_the_clear_in_small_buffers() {
-        let blocks = Arc::new(Mutex::new(Vec::new()));
+        let blocks = Arc::new(Mutex::new(Shared::default()));
         let chunk = [RAN, A].concat();
         let mut observer = Observer::new(Chunks(vec![chunk.clone()]), blocks);
         let mut buf = vec![0u8; chunk.len() + CLEAR.len()];
@@ -662,7 +758,7 @@ mod tests {
     #[test]
     fn a_full_buffer_still_reads_and_clears_in_order() {
         // Too small to hold the clear: it and what follows come on later reads.
-        let blocks = Arc::new(Mutex::new(Vec::new()));
+        let blocks = Arc::new(Mutex::new(Shared::default()));
         let chunk = [RAN, A, b"$ "].concat();
         let mut observer = Observer::new(Chunks(vec![chunk]), blocks);
         let mut out = Vec::new();

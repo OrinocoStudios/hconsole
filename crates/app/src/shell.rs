@@ -35,11 +35,13 @@ const ZSHRC: &str = r#"ZDOTDIR=$_ot_user
 unset _ot_dir _ot_user
 
 # Command blocks: A before each prompt, C;<command> as it starts, D;<exit>.
+# OSC 7 tells the app the working directory, since the prompt is hidden.
 _ot_running=
 _ot_precmd() {
   local code=$?
   [[ -n $_ot_running ]] && printf '\e]133;D;%s\a' $code
   _ot_running=
+  printf '\e]7;file://%s%s\a' "$HOST" "${${PWD//\%/%25}// /%20}"
   printf '\e]133;A\a'
 }
 _ot_preexec() {
@@ -158,6 +160,11 @@ mod tests {
             out.contains("\x1b]133;C;false\x07\x1b]133;D;1\x07"),
             "{out:?}"
         );
+        // The working directory (the test's own), with the host before it.
+        let cwd = std::env::current_dir().unwrap().display().to_string();
+        assert!(out.contains("\x1b]7;file://"), "{out:?}");
+        let path = cwd.replace('%', "%25").replace(' ', "%20");
+        assert!(out.contains(&format!("{path}\x07\x1b]133;A")), "{out:?}");
     }
 
     #[test]

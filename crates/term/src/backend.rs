@@ -1,5 +1,5 @@
 use crate::actions::Action;
-use crate::blocks::{Block, MarkedPty};
+use crate::blocks::{Block, MarkedPty, Phase, Shared};
 use crate::settings::BackendSettings;
 use alacritty_terminal::event::{Event, EventListener, Notify, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
@@ -132,8 +132,8 @@ impl From<TerminalSize> for WindowSize {
 
 pub struct Backend {
     term: Arc<FairMutex<Term<EventProxy>>>,
-    /// Commands the shell finished since the app last asked.
-    blocks: Arc<Mutex<Vec<Block>>>,
+    /// Blocks, phase and working directory from the shell's marks.
+    shell: Arc<Mutex<Shared>>,
     size: TerminalSize,
     notifier: Notifier,
     last_content: RenderableContent,
@@ -156,8 +156,8 @@ impl Backend {
         let config = term::Config::default();
         let terminal_size = TerminalSize::default();
         let pty = tty::new(&pty_config, terminal_size.into(), id)?;
-        let blocks = Arc::new(Mutex::new(Vec::new()));
-        let pty = MarkedPty::new(pty, blocks.clone())?;
+        let shell = Arc::new(Mutex::new(Shared::default()));
+        let pty = MarkedPty::new(pty, shell.clone())?;
 
         let event_proxy = EventProxy(pty_event_proxy_sender);
 
@@ -184,7 +184,7 @@ impl Backend {
 
         Ok(Self {
             term: term.clone(),
-            blocks,
+            shell,
             size: terminal_size,
             notifier,
             last_content: initial_content,
@@ -194,8 +194,21 @@ impl Backend {
 
     /// Takes the commands the shell finished since the last call.
     pub fn take_blocks(&self) -> Vec<Block> {
-        let mut blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut *blocks)
+        std::mem::take(&mut self.shell().blocks)
+    }
+
+    /// Whether the shell is at its prompt or running a command.
+    pub fn phase(&self) -> Phase {
+        self.shell().phase
+    }
+
+    /// The shell's working directory, once it reported one.
+    pub fn cwd(&self) -> Option<String> {
+        self.shell().cwd.clone()
+    }
+
+    fn shell(&self) -> std::sync::MutexGuard<'_, Shared> {
+        self.shell.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn handle(&mut self, cmd: Command) -> Action {

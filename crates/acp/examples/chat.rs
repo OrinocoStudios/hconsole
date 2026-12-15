@@ -3,7 +3,11 @@
 //! Usage: cargo run -p acp --example chat -- <cwd> <state dir> <profiles> <step>...
 //!   profiles: comma-separated agent names in relay order (claude,codex,grok)
 //!   step: a prompt, or `/switch <profile>`
-//! The adapters must be on PATH. Every agent permission request is refused.
+//! Adapters come from the repo's `adapters/` (or PATH). Permission requests
+//! are refused unless `ALLOW_TOOLS=1`.
+//! Over SSH: `REMOTE_HOST=<ssh host>` (and `REMOTE_ROOT`, default `~`) runs the
+//! tools there through `orinoco-remote` (`cargo build -p remote` first).
+//! `SKILL_ROOT=<dir>` offers the skills found there.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +17,8 @@ use std::thread;
 use acp::driver::{Driver, Event, Launched};
 use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Profile};
-use harness::launch::{Dirs, Request, prepare};
+use harness::launch::{Dirs, Remote, Request, prepare};
+use harness::skills;
 use serde_json::{Value, json};
 
 fn main() {
@@ -35,15 +40,28 @@ fn main() {
         adapters: installed_adapters(),
     };
 
+    let skills = std::env::var("SKILL_ROOT")
+        .map(|root| skills::discover(&[PathBuf::from(root)]))
+        .unwrap_or_default();
+    let remote = std::env::var("REMOTE_HOST").ok().map(|host| Remote {
+        // Built next to this example's dir: target/<profile>/orinoco-remote.
+        program: std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.parent()?.join("orinoco-remote")))
+            .expect("target dir"),
+        host,
+        root: std::env::var("REMOTE_ROOT").unwrap_or_else(|_| "~".into()),
+    });
+
     let launch_dir = cwd.clone();
     let launcher = move |profile: &Profile, handler: Arc<dyn Handler>| {
         let request = Request {
             base_preamble: "Keep replies to one short sentence.",
-            skills: &[],
+            skills: &skills,
             disabled_skills: &[],
             enabled_mcps: &[],
             grok_process_plugins: &[],
-            remote_tools: None,
+            remote: remote.clone(),
         };
         let spec = prepare(profile, &dirs, &request)?;
         let connection = Connection::spawn(&spec, &launch_dir, handler)?;
@@ -64,8 +82,14 @@ fn main() {
         }
     });
 
-    let mut driver = Driver::start(launcher, profiles, cwd, tx, Arc::new(refuse))
-        .unwrap_or_else(|e| panic!("start: {e}"));
+    let kind = if std::env::var("ALLOW_TOOLS").is_ok_and(|v| v == "1") {
+        "allow_once"
+    } else {
+        "reject"
+    };
+    let answer = Arc::new(move |method: &str, params: &Value| pick(method, params, kind));
+    let mut driver =
+        Driver::start(launcher, profiles, cwd, tx, answer).unwrap_or_else(|e| panic!("start: {e}"));
     for step in steps {
         println!("\n>>> [{}] {step}", driver.active());
         let outcome = match step.strip_prefix("/switch ") {
@@ -81,16 +105,17 @@ fn main() {
     let _ = printer.join();
 }
 
-fn refuse(method: &str, params: &Value) -> Result<Value, RpcError> {
+/// Answers a permission request with the first option whose kind starts with `kind`.
+fn pick(method: &str, params: &Value, kind: &str) -> Result<Value, RpcError> {
     if method != "session/request_permission" {
         return Err(RpcError::method_not_found(method));
     }
     let options = params["options"].as_array().cloned().unwrap_or_default();
-    let reject = options
+    let chosen = options
         .iter()
-        .find(|o| o["kind"].as_str().is_some_and(|k| k.starts_with("reject")))
+        .find(|o| o["kind"].as_str().is_some_and(|k| k.starts_with(kind)))
         .or(options.first());
-    Ok(match reject {
+    Ok(match chosen {
         Some(o) => json!({"outcome": {"outcome": "selected", "optionId": o["optionId"]}}),
         None => json!({"outcome": {"outcome": "cancelled"}}),
     })

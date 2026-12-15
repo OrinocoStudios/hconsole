@@ -16,7 +16,7 @@ fn main() {
         .unwrap_or_default();
     let all = harness::skills::discover(&roots);
     let skills = harness::skills::enabled(&all, &disabled);
-    let preamble = harness::preamble::build("", &skills);
+    let preamble = harness::preamble::build("", &skills, harness::preamble::SkillsFrom::Files);
     println!("{} skills, preamble {} bytes", skills.len(), preamble.len());
     for skill in skills
         .iter()

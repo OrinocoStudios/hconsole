@@ -1,7 +1,7 @@
 # ACP matrix (spikes 2026-12-14)
 
 How each agent CLI behaves behind the harness. Probes: `tools/acp_probe.py`
-(env `CAPS`, `AUTH_METHOD`, `NEW_EXTRA`, `NEW_META`) and `tools/remote_mcp.py`.
+(env `CAPS`, `AUTH_METHOD`, `NEW_EXTRA`, `NEW_META`); remote tools: `crates/remote` (`orinoco-remote`).
 
 | | local login | preamble | trimming global context | delegates fs + terminal to client |
 |---|---|---|---|---|
@@ -56,3 +56,12 @@ Open:
 - `adapters/package.json` fija `@agentclientprotocol/claude-agent-acp` 0.117.1 y `@agentclientprotocol/codex-acp` 2.14.1. Instalar con `npm install --prefix adapters`; `adapters/node_modules` no se versiona.
 - `launch::Dirs.adapters` apunta a `adapters/node_modules/.bin`; `None` los busca en `PATH`. Grok sigue en `PATH` (habla ACP él mismo).
 - Probado sin el scratchpad en `PATH`: Claude «OK» → `/switch codex` → Codex «You asked me to remember "mango."».
+
+## SSH real: crate `remote` (`orinoco-remote`, 2026-12-15)
+
+- MCP stdio en Rust con `read_file`, `write_file`, `edit_file`, `run_command` y `read_skill`; ejecuta en el host con el `ssh` del sistema (`~/.ssh/config`, `BatchMode`, una conexión compartida `ControlMaster` en `~/.ssh/orinoco-%C`, 10 min de vida).
+- `read_skill` lee la skill en el Mac: por SSH las tools nativas están apagadas, así que el preámbulo nombra las skills sin ruta (`SkillsFrom::ReadSkillTool`). Solo sirve las skills activas.
+- `harness::launch::Request.remote = Some(Remote {program, host, root})` arma la entrada MCP; ningún login sale del Mac.
+- Timeout: el host lo para (`timeout -k 2 N`, sale 124) y el Mac mata el grupo de procesos 5 s después si el host no puede.
+- Probado en el homelab: Claude (skill → escribe `handshake.txt` → lee `notes.txt` → `uname -n`), relevo a Codex que edita el fichero en remoto; carpeta local vacía; `sleep` cortado sin quedar vivo en el host.
+- Pendiente: llamadas a tools en serie (una `run_command` larga bloquea las demás); hosts con shell de login csh/tcsh y scripts de varias líneas.

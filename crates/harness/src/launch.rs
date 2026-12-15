@@ -12,17 +12,24 @@ use config::{Agent, Profile};
 use serde_json::{Value, json};
 
 use crate::grok_home::{self, GrokSetup};
+use crate::preamble::{self, SkillsFrom};
 use crate::skills::{self, Skill};
-use crate::{codex_home, home, preamble};
+use crate::{codex_home, home};
 
-/// A stdio MCP server, as ACP's `session/new` takes it.
+/// An SSH session: its tools run on `host` through `orinoco-remote`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct McpServer {
-    pub name: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
+pub struct Remote {
+    /// The `orinoco-remote` binary.
+    pub program: PathBuf,
+    pub host: String,
+    /// Dir on the host the session works in.
+    pub root: String,
 }
+
+/// The remote tool that hands the agent a skill from this machine.
+pub const READ_SKILL_TOOL: &str = "read_skill";
+/// Env var telling `orinoco-remote` the enabled skills, as `{name: SKILL.md path}`.
+pub const SKILLS_ENV: &str = "ORINOCO_SKILLS";
 
 pub struct Dirs {
     /// The user's home, holding `.codex` and `.grok`.
@@ -46,7 +53,7 @@ pub struct Request<'a> {
     pub grok_process_plugins: &'a [String],
     /// Remote tools for an SSH session. Grok needs none: it routes its own
     /// file and terminal calls through the ACP client.
-    pub remote_tools: Option<McpServer>,
+    pub remote: Option<Remote>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -62,12 +69,23 @@ pub struct LaunchSpec {
 
 pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<LaunchSpec> {
     let agent = profile.agent;
+    let over_ssh = request.remote.is_some();
+    let enabled = skills::enabled(request.skills, request.disabled_skills);
     let indexed = || {
-        let enabled = skills::enabled(request.skills, request.disabled_skills);
-        preamble::build(request.base_preamble, &enabled)
+        let from = if over_ssh {
+            SkillsFrom::ReadSkillTool
+        } else {
+            SkillsFrom::Files
+        };
+        preamble::build(request.base_preamble, &enabled, from)
     };
-    let remote = || -> Vec<Value> { request.remote_tools.iter().map(McpServer::to_acp).collect() };
-    let over_ssh = request.remote_tools.is_some();
+    let remote = || -> Vec<Value> {
+        request
+            .remote
+            .iter()
+            .map(|r| remote_server(r, &enabled))
+            .collect()
+    };
     Ok(match agent {
         Agent::Claude => {
             let mut options = json!({ "settingSources": [] });
@@ -105,7 +123,7 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
         }
         Agent::Grok => {
             let setup = GrokSetup {
-                preamble: &preamble::build(request.base_preamble, &[]),
+                preamble: &preamble::build(request.base_preamble, &[], SkillsFrom::Files),
                 disabled_skills: request.disabled_skills,
                 process_plugins: request.grok_process_plugins,
                 enabled_mcps: request.enabled_mcps,
@@ -194,15 +212,18 @@ const CLAUDE_NATIVE_TOOLS: &[&str] = &[
     "LS",
 ];
 
-impl McpServer {
-    fn to_acp(&self) -> Value {
-        let env: Vec<Value> = self
-            .env
-            .iter()
-            .map(|(name, value)| json!({"name": name, "value": value}))
-            .collect();
-        json!({"name": self.name, "command": self.command, "args": self.args, "env": env})
-    }
+/// The `orinoco-remote` MCP server, as ACP's `session/new` takes it.
+fn remote_server(remote: &Remote, skills: &[&Skill]) -> Value {
+    let files: serde_json::Map<String, Value> = skills
+        .iter()
+        .map(|s| (s.name.clone(), Value::from(s.file().display().to_string())))
+        .collect();
+    json!({
+        "name": "remote",
+        "command": remote.program.display().to_string(),
+        "args": ["--host", remote.host, "--root", remote.root],
+        "env": [{"name": SKILLS_ENV, "value": Value::Object(files).to_string()}],
+    })
 }
 
 #[cfg(test)]
@@ -249,11 +270,10 @@ mod tests {
             disabled_skills: disabled,
             enabled_mcps: &[],
             grok_process_plugins: &[],
-            remote_tools: remote.then(|| McpServer {
-                name: "remote".into(),
-                command: "orinoco-remote".into(),
-                args: vec!["--host".into(), "homelab".into()],
-                env: vec![("A".into(), "1".into())],
+            remote: remote.then(|| Remote {
+                program: PathBuf::from("/bin/orinoco-remote"),
+                host: "homelab".into(),
+                root: "~/work".into(),
             }),
         }
     }
@@ -303,11 +323,14 @@ mod tests {
             &request(&f, &[], true),
         )
         .unwrap();
+        let server = &s.session_new["mcpServers"][0];
+        assert_eq!(server["name"], "remote");
+        assert_eq!(server["command"], "/bin/orinoco-remote");
         assert_eq!(
-            s.session_new["mcpServers"],
-            json!([{"name": "remote", "command": "orinoco-remote", "args": ["--host", "homelab"],
-                    "env": [{"name": "A", "value": "1"}]}])
+            server["args"],
+            json!(["--host", "homelab", "--root", "~/work"])
         );
+        assert_eq!(server["env"][0]["name"], SKILLS_ENV);
         let blocked = s.session_new["_meta"]["claudeCode"]["options"]["disallowedTools"]
             .as_array()
             .unwrap();
@@ -494,5 +517,47 @@ mod tests {
         assert_eq!(program(Agent::Claude), "/opt/adapters/claude-agent-acp");
         assert_eq!(program(Agent::Codex), "/opt/adapters/codex-acp");
         assert_eq!(program(Agent::Grok), "grok");
+    }
+
+    #[test]
+    fn over_ssh_skills_are_read_through_the_remote_tool() {
+        let f = fixture();
+        let prompt = |agent, remote| {
+            let s = prepare(&Profile::of(agent), &f.dirs, &request(&f, &[], remote)).unwrap();
+            match agent {
+                Agent::Claude => s.session_new["systemPrompt"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                _ => env(&s, "CODEX_CONFIG").unwrap().to_owned(),
+            }
+        };
+        for agent in [Agent::Claude, Agent::Codex] {
+            let local = prompt(agent, false);
+            assert!(local.contains("/skills/tdd/SKILL.md"), "{local}");
+            let remote = prompt(agent, true);
+            assert!(remote.contains("read_skill"), "{remote}");
+            assert!(remote.contains("tdd"), "{remote}");
+            assert!(!remote.contains("/skills/tdd/SKILL.md"), "{remote}");
+        }
+    }
+
+    #[test]
+    fn the_remote_tools_serve_only_the_enabled_skills() {
+        let f = fixture();
+        let disabled = ["video".to_owned()];
+        let s = prepare(
+            &Profile::of(Agent::Claude),
+            &f.dirs,
+            &request(&f, &disabled, true),
+        )
+        .unwrap();
+        let served = s.session_new["mcpServers"][0]["env"][0]["value"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(served).unwrap(),
+            json!({"tdd": "/skills/tdd/SKILL.md"})
+        );
     }
 }

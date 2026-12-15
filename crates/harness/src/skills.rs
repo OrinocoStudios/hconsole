@@ -12,6 +12,15 @@ pub struct Skill {
     pub dir: PathBuf,
 }
 
+impl Skill {
+    /// The skill's `SKILL.md`.
+    pub fn file(&self) -> PathBuf {
+        self.dir.join(SKILL_FILE)
+    }
+}
+
+const SKILL_FILE: &str = "SKILL.md";
+
 /// Skills found under `roots`, sorted by name. When two roots hold a skill
 /// with the same name, the earlier root wins.
 pub fn discover(roots: &[PathBuf]) -> Vec<Skill> {
@@ -38,7 +47,7 @@ pub fn enabled<'a>(skills: &'a [Skill], disabled: &[String]) -> Vec<&'a Skill> {
 }
 
 fn read_skill(dir: &Path) -> Option<Skill> {
-    let block = read_frontmatter(&dir.join("SKILL.md"))?;
+    let block = read_frontmatter(&dir.join(SKILL_FILE))?;
     let field = |key: &str| frontmatter_field(&block, key).filter(|value| !value.is_empty());
     let name = field("name").or_else(|| Some(dir.file_name()?.to_string_lossy().into_owned()))?;
     Some(Skill {

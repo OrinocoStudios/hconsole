@@ -29,8 +29,6 @@ const EDITOR: &str = "editor";
 const PALETTE: &str = "palette";
 /// Where the app keeps its own files, under the user's home.
 const STATE: &str = ".local/state/orinoco-term";
-/// The most output lines a block card shows; the rest sits above them.
-const SHOWN_LINES: usize = 200;
 /// How long a line sent at the prompt has to get its mark.
 const SENT_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 /// The most blocks a tab keeps; older ones are dropped.
@@ -66,13 +64,20 @@ struct Tab {
     phase: Phase,
     /// The shell's working directory, shown in the editor.
     cwd: Option<String>,
-    /// The live terminal shows at the prompt too: the shell waits on input
-    /// no mark announced (`quote>`), or the user asked for it (⌘E).
-    reveal: bool,
-    /// Marks seen when a line was last sent at the prompt.
-    sent: Option<u64>,
-    /// Marks seen so far: a new one, even C/D/A in one read, ends `reveal`.
-    seen: u64,
+    /// A line was sent at the prompt and no mark has answered yet.
+    awaiting: bool,
+    /// No mark answered in time: zsh waits on input (`quote>`), so the live
+    /// terminal shows until the next mark.
+    waiting: bool,
+    /// The user asked to see the live terminal (⌘E).
+    shown: bool,
+}
+
+impl Tab {
+    /// At the prompt the editor is the input and the live terminal hides.
+    fn hides_terminal(&self) -> bool {
+        self.phase == Phase::Prompt && !self.waiting && !self.shown
+    }
 }
 
 struct App {
@@ -126,10 +131,8 @@ enum Message {
     Prompt(String),
     /// A line sent at the prompt had time to get its mark.
     CheckSent(u64),
-    /// A click on the block cards: typing goes back to the terminal, or to
-    /// the editor when the shell is at its prompt.
-    FocusTerminal,
-    FocusEditor,
+    /// A click on the block cards: typing goes back to where it belongs.
+    Focus,
     Send,
     Agent(u64, Note),
     Answer(Option<String>),
@@ -182,13 +185,16 @@ impl App {
 
     fn open(&mut self, target: Target) {
         let (program, args) = tab_command(&target, &self.shell);
+        let env = self
+            .hooks
+            .as_deref()
+            .map(|hooks| shell::env(&target, &self.shell, hooks, self.user_zdotdir.clone()))
+            .unwrap_or_default();
         let settings = iced_term::settings::Settings {
             backend: iced_term::settings::BackendSettings {
-                env: self
-                    .hooks
-                    .as_deref()
-                    .map(|hooks| shell::env(&target, &self.shell, hooks, self.user_zdotdir.clone()))
-                    .unwrap_or_default(),
+                // Only a shell given the hooks prints marks worth recording.
+                marks: !env.is_empty(),
+                env,
                 program,
                 args,
                 working_directory: Some(self.home.clone()),
@@ -210,9 +216,9 @@ impl App {
                     finished: 0,
                     phase: Phase::Unknown,
                     cwd: None,
-                    reveal: false,
-                    sent: None,
-                    seen: 0,
+                    awaiting: false,
+                    waiting: false,
+                    shown: false,
                 });
                 self.select(self.tabs.len() - 1);
             }
@@ -243,16 +249,17 @@ impl App {
                 }
                 let tab = &mut self.tabs[at];
                 let action = tab.term.handle(iced_term::Command::ProxyToBackend(cmd));
-                let new = tab.term.take_blocks();
-                tab.finished += new.len() as u64;
-                tab.blocks.extend(new);
+                let state = tab.term.take_shell_state();
+                tab.finished += state.blocks.len() as u64;
+                tab.blocks.extend(state.blocks);
                 let excess = tab.blocks.len().saturating_sub(MAX_BLOCKS);
                 tab.blocks.drain(..excess);
-                tab.cwd = tab.term.cwd().or(tab.cwd.take());
-                tab.phase = tab.term.phase();
-                let marked = std::mem::replace(&mut tab.seen, tab.term.marks()) != tab.seen;
+                tab.cwd = state.cwd.or(tab.cwd.take());
+                tab.phase = state.phase;
+                let marked = state.marked;
                 if marked {
-                    tab.reveal = false;
+                    tab.awaiting = false;
+                    tab.waiting = false;
                 }
                 if let iced_term::actions::Action::Shutdown = action {
                     return self.close_tab(at);
@@ -262,20 +269,15 @@ impl App {
                 }
             }
             Message::Prompt(prompt) => self.prompt = prompt,
-            Message::FocusEditor => return operation::focus(Id::new(EDITOR)),
-            Message::FocusTerminal => {
-                if let Some(tab) = self.tabs.get(self.current) {
-                    return operation::focus(tab.term.widget_id().clone());
-                }
-            }
+            Message::Focus => return self.focus_input(),
             Message::Send => return self.send(),
             Message::CheckSent(id) => {
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.term.id == id) else {
                     return Task::none();
                 };
                 // No prompt or command mark since: zsh wants more (`quote>`).
-                if tab.sent.take() == Some(tab.term.marks()) {
-                    tab.reveal = true;
+                if std::mem::take(&mut tab.awaiting) {
+                    tab.waiting = true;
                     return self.focus_input();
                 }
             }
@@ -362,7 +364,7 @@ impl App {
             Action::ToggleMode => self.mode = self.mode.toggled(),
             Action::ShowTerminal => {
                 if let Some(tab) = self.tabs.get_mut(self.current) {
-                    tab.reveal = !tab.reveal;
+                    tab.shown = !tab.shown;
                 }
             }
             Action::Tab(_) | Action::Palette => {}
@@ -374,7 +376,7 @@ impl App {
     /// while a command runs (Ctrl-C, passwords) or when it shows anyway.
     fn focus_input(&self) -> Task<Message> {
         match self.tabs.get(self.current) {
-            Some(tab) if tab.phase == Phase::Running || tab.reveal => {
+            Some(tab) if tab.phase == Phase::Running || tab.waiting || tab.shown => {
                 operation::focus(tab.term.widget_id().clone())
             }
             _ => operation::focus(Id::new(EDITOR)),
@@ -431,7 +433,7 @@ impl App {
                 }
                 // A command or an empty Enter answers with a mark at once;
                 // silence means zsh waits for more of the line.
-                tab.sent = Some(tab.term.marks());
+                tab.awaiting = true;
                 return after(SENT_GRACE, Message::CheckSent(tab.term.id));
             }
             Submit::Nothing => return Task::none(),
@@ -532,7 +534,7 @@ impl App {
         let mut body = column![self.tab_bar()];
         let current = self.tabs.get(self.current);
         // At the prompt the editor is the input: the live terminal hides.
-        let at_prompt = current.is_some_and(|t| t.phase == Phase::Prompt && !t.reveal);
+        let at_prompt = current.is_some_and(Tab::hides_terminal);
         let tab = current.filter(|t| !t.blocks.is_empty());
         if let Some(tab) = tab {
             // Rebuilt only when a block finishes, not on every terminal tick.
@@ -547,11 +549,7 @@ impl App {
                         .padding([6, 10])
                         .height(Length::FillPortion(3)),
                 )
-                .on_press(if at_prompt {
-                    Message::FocusEditor
-                } else {
-                    Message::FocusTerminal
-                })
+                .on_press(Message::Focus)
                 .interaction(iced::mouse::Interaction::Idle),
             );
         }
@@ -855,8 +853,7 @@ fn block_card(block: &Block) -> Element<'static, Message> {
         .align_y(iced::Alignment::Center)
         .into()
     };
-    let start = block.lines.len().saturating_sub(SHOWN_LINES);
-    let hidden = block.omitted + start;
+    let hidden = block.omitted;
     let mut output = column![];
     if hidden > 0 {
         output = output.push(
@@ -865,13 +862,13 @@ fn block_card(block: &Block) -> Element<'static, Message> {
                 .color(style::MUTED),
         );
     }
-    for line in &block.lines[start..] {
-        // An empty line still takes a line's height.
-        let blank = [Run {
-            text: " ".into(),
-            fg: Ansi::Named(NamedColor::Foreground),
-            bold: false,
-        }];
+    // An empty line still takes a line's height.
+    let blank = [Run {
+        text: " ".into(),
+        fg: Ansi::Named(NamedColor::Foreground),
+        bold: false,
+    }];
+    for line in &block.lines {
         let runs = if line.is_empty() { &blank[..] } else { line };
         let spans = runs.iter().map(|run| {
             span(run.text.clone())

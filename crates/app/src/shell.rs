@@ -46,7 +46,8 @@ _ot_precmd() {
   [[ -n $_ot_running ]] && printf '\e]133;D;%s;%s\a' $_ot_mark $code
   _ot_running=
   printf '\e]7;file://%s%s\a' "$HOST" "${${PWD//\%/%25}// /%20}"
-  printf '\e]133;A;%s\a' $_ot_mark
+  # Then clear the screen: what came before is in a card now.
+  printf '\e]133;A;%s\a\e[H\e[2J\e[3J' $_ot_mark
 }
 _ot_preexec() {
   _ot_running=1
@@ -59,13 +60,15 @@ preexec_functions+=(_ot_preexec)
 /// Writes the startup files under `state` and returns their folder.
 pub fn install(state: &Path) -> io::Result<PathBuf> {
     let dir = state.join("zsh");
-    std::fs::create_dir_all(&dir)?;
+    harness::home::create_private_dir(&dir)?;
+    // Staged and renamed: a zsh starting in another window never reads a
+    // half-written file.
     for (name, body) in [
         (".zshenv", ZSHENV),
         (".zprofile", ZPROFILE),
         (".zshrc", ZSHRC),
     ] {
-        std::fs::write(dir.join(name), body)?;
+        harness::home::write_private(&dir.join(name), body)?;
     }
     Ok(dir)
 }
@@ -183,7 +186,7 @@ mod tests {
         assert!(out.contains("\x1b]7;file://"), "{out:?}");
         let path = cwd.replace('%', "%25").replace(' ', "%20");
         assert!(
-            out.contains(&format!("{path}\x07\x1b]133;A;tok\x07")),
+            out.contains(&format!("{path}\x07\x1b]133;A;tok\x07\x1b[H")),
             "{out:?}"
         );
     }

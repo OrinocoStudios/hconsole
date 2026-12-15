@@ -3,7 +3,11 @@
 
 use iced::widget::{button, container, markdown, text_input};
 use iced::{Background, Border, Color, Font, Theme, color};
-use iced_term::blocks::{Ansi, NamedColor, Rgb};
+use std::sync::LazyLock;
+
+use iced_term::blocks::Ansi;
+#[cfg(test)]
+use iced_term::blocks::{NamedColor, Rgb};
 
 pub const BG: Color = color!(0x111317);
 pub const SURFACE: Color = color!(0x1a1d22);
@@ -67,18 +71,24 @@ pub const ANSI: [Color; 16] = [
 /// The terminal's colours: [`ANSI`] plus the dim ones only it needs.
 pub fn terminal_palette() -> iced_term::ColorPalette {
     let c = |s: &str| s.to_owned();
-    let [black, red, green, yellow, blue, magenta, cyan, white] =
-        [0, 1, 2, 3, 4, 5, 6, 7].map(|i| hex(ANSI[i]));
     let [
-        b_black,
-        b_red,
-        b_green,
-        b_yellow,
-        b_blue,
-        b_magenta,
-        b_cyan,
-        b_white,
-    ] = [8, 9, 10, 11, 12, 13, 14, 15].map(|i| hex(ANSI[i]));
+        black,
+        red,
+        green,
+        yellow,
+        blue,
+        magenta,
+        cyan,
+        white,
+        bright_black,
+        bright_red,
+        bright_green,
+        bright_yellow,
+        bright_blue,
+        bright_magenta,
+        bright_cyan,
+        bright_white,
+    ] = ANSI.map(hex);
     iced_term::ColorPalette {
         foreground: hex(TEXT),
         background: hex(BG),
@@ -90,14 +100,14 @@ pub fn terminal_palette() -> iced_term::ColorPalette {
         magenta,
         cyan,
         white,
-        bright_black: b_black,
-        bright_red: b_red,
-        bright_green: b_green,
-        bright_yellow: b_yellow,
-        bright_blue: b_blue,
-        bright_magenta: b_magenta,
-        bright_cyan: b_cyan,
-        bright_white: b_white,
+        bright_black,
+        bright_red,
+        bright_green,
+        bright_yellow,
+        bright_blue,
+        bright_magenta,
+        bright_cyan,
+        bright_white,
         bright_foreground: None,
         dim_foreground: hex(MUTED),
         dim_black: c("#14161a"),
@@ -111,36 +121,16 @@ pub fn terminal_palette() -> iced_term::ColorPalette {
     }
 }
 
+/// The live terminal's theme: block cards colour output the same way.
+static TERMINAL: LazyLock<iced_term::Theme> = LazyLock::new(|| {
+    iced_term::Theme::new(iced_term::settings::ThemeSettings::new(Box::new(
+        terminal_palette(),
+    )))
+});
+
 /// The window colour for a colour a command printed.
 pub fn ansi(color: Ansi) -> Color {
-    match color {
-        Ansi::Spec(Rgb { r, g, b }) => Color::from_rgb8(r, g, b),
-        Ansi::Indexed(i) => indexed(i),
-        Ansi::Named(NamedColor::Background) => BG,
-        Ansi::Named(NamedColor::DimForeground) => MUTED,
-        Ansi::Named(named) => match named as usize {
-            normal @ 0..16 => ANSI[normal],
-            // DimBlack..=DimWhite: the normal colour, faded.
-            dim @ 259..=266 => ANSI[dim - 259].scale_alpha(0.7),
-            _ => TEXT,
-        },
-    }
-}
-
-/// xterm's 256 colours: the 16 ANSI ones, a 6x6x6 cube, then 24 greys.
-fn indexed(i: u8) -> Color {
-    let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-    match i {
-        0..16 => ANSI[i as usize],
-        16..232 => {
-            let i = i - 16;
-            Color::from_rgb8(level(i / 36), level(i / 6 % 6), level(i % 6))
-        }
-        _ => {
-            let grey = 8 + (i - 232) * 10;
-            Color::from_rgb8(grey, grey, grey)
-        }
-    }
+    TERMINAL.get_color(color)
 }
 
 fn hex(color: Color) -> String {
@@ -267,8 +257,8 @@ mod tests {
     }
 
     #[test]
-    fn a_dim_colour_is_its_normal_one_faded() {
-        assert_eq!(ansi(Ansi::Named(NamedColor::DimRed)), FAIL.scale_alpha(0.7));
+    fn a_dim_colour_matches_the_live_terminal() {
+        assert_eq!(ansi(Ansi::Named(NamedColor::DimRed)), color!(0xa84c4c));
     }
 
     #[test]

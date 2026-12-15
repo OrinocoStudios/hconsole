@@ -57,24 +57,10 @@ impl Terminal {
         })
     }
 
-    /// Commands the shell finished since the last call (see [`crate::blocks`]).
-    pub fn take_blocks(&self) -> Vec<crate::blocks::Block> {
-        self.backend.take_blocks()
-    }
-
-    /// Whether the shell is at its prompt or running a command.
-    pub fn phase(&self) -> crate::blocks::Phase {
-        self.backend.phase()
-    }
-
-    /// The shell's working directory, once it reported one.
-    pub fn cwd(&self) -> Option<String> {
-        self.backend.cwd()
-    }
-
-    /// How many prompt and command marks the shell has printed.
-    pub fn marks(&self) -> u64 {
-        self.backend.marks()
+    /// Finished blocks, phase and directory from the shell's marks, since
+    /// the last call.
+    pub fn take_shell_state(&self) -> crate::blocks::Shared {
+        self.backend.take_shell_state()
     }
 
     pub fn widget_id(&self) -> &iced::widget::Id {

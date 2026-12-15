@@ -22,6 +22,8 @@ pub struct BackendSettings {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub working_directory: Option<PathBuf>,
+    /// The shell prints our marks (zsh with the hooks): record its blocks.
+    pub marks: bool,
 }
 
 impl Default for BackendSettings {
@@ -31,6 +33,7 @@ impl Default for BackendSettings {
             args: vec![],
             env: HashMap::new(),
             working_directory: None,
+            marks: false,
         }
     }
 }

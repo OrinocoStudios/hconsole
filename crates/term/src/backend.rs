@@ -1,5 +1,5 @@
 use crate::actions::Action;
-use crate::blocks::{Block, MarkedPty, Phase, Shared};
+use crate::blocks::{MarkedPty, Shared};
 use crate::settings::BackendSettings;
 use alacritty_terminal::event::{Event, EventListener, Notify, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
@@ -147,9 +147,11 @@ impl Backend {
         settings: BackendSettings,
     ) -> Result<Self> {
         // The shell's hooks sign their marks with it; others are ignored.
-        let token = crate::blocks::new_token();
+        let token = settings.marks.then(crate::blocks::new_token);
         let mut env = settings.env;
-        env.insert(crate::blocks::MARK_ENV.to_owned(), token.clone());
+        if let Some(token) = &token {
+            env.insert(crate::blocks::MARK_ENV.to_owned(), token.clone());
+        }
         let pty_config = tty::Options {
             shell: Some(tty::Shell::new(settings.program, settings.args)),
             working_directory: settings.working_directory,
@@ -161,7 +163,7 @@ impl Backend {
         let terminal_size = TerminalSize::default();
         let pty = tty::new(&pty_config, terminal_size.into(), id)?;
         let shell = Arc::new(Mutex::new(Shared::default()));
-        let pty = MarkedPty::new(pty, shell.clone(), token.into_bytes())?;
+        let pty = MarkedPty::new(pty, shell.clone(), token.map(String::into_bytes))?;
 
         let event_proxy = EventProxy(pty_event_proxy_sender);
 
@@ -197,23 +199,9 @@ impl Backend {
     }
 
     /// Takes the commands the shell finished since the last call.
-    pub fn take_blocks(&self) -> Vec<Block> {
-        std::mem::take(&mut self.shell().blocks)
-    }
-
-    /// Whether the shell is at its prompt or running a command.
-    pub fn phase(&self) -> Phase {
-        self.shell().phase
-    }
-
-    /// The shell's working directory, once it reported one.
-    pub fn cwd(&self) -> Option<String> {
-        self.shell().cwd.clone()
-    }
-
-    /// How many prompt and command marks the shell has printed.
-    pub fn marks(&self) -> u64 {
-        self.shell().marks
+    /// What the shell's marks changed since the last call.
+    pub fn take_shell_state(&self) -> Shared {
+        self.shell().take()
     }
 
     fn shell(&self) -> std::sync::MutexGuard<'_, Shared> {

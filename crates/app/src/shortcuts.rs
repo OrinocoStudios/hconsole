@@ -29,7 +29,12 @@ pub const MASKED: [&str; 14] = [
 pub fn shortcut(key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
     match key {
         Key::Named(Named::Escape) if modifiers.is_empty() => Some(Shortcut::Escape),
-        Key::Character(c) if modifiers.command() && !modifiers.control() && !modifiers.alt() => {
+        Key::Character(c)
+            if modifiers.command()
+                && !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.shift() =>
+        {
             match c.to_ascii_lowercase().as_str() {
                 "i" => Some(Shortcut::ToggleMode),
                 "t" => Some(Shortcut::NewTab),
@@ -118,6 +123,15 @@ mod tests {
         assert_eq!(
             shortcut(&char("I"), Modifiers::COMMAND),
             Some(Shortcut::ToggleMode)
+        );
+    }
+
+    #[test]
+    fn shift_command_is_not_a_shortcut() {
+        // The terminal masks only plain ⌘ letters: with Shift it would type "I".
+        assert_eq!(
+            shortcut(&char("I"), Modifiers::COMMAND | Modifiers::SHIFT),
+            None
         );
     }
 

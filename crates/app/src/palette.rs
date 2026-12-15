@@ -52,15 +52,21 @@ fn ssh(host: &str) -> Item {
 /// The items `query` matches, best first. `ssh <host>` also offers a host
 /// that is not in `~/.ssh/config`.
 pub fn search(items: &[Item], query: &str) -> Vec<Item> {
-    let query = query.trim().to_lowercase();
+    let typed = query.trim();
+    let query = typed.to_lowercase();
     let mut found: Vec<(usize, &Item)> = items
         .iter()
         .filter_map(|item| rank(&item.label.to_lowercase(), &query).map(|r| (r, item)))
         .collect();
     found.sort_by_key(|(rank, _)| *rank);
     let mut found: Vec<Item> = found.into_iter().map(|(_, item)| item.clone()).collect();
-    if let Some(host) = query.strip_prefix("ssh ").map(str::trim)
+    // The host as typed: a user name is case-sensitive.
+    if let Some(host) = typed
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("ssh "))
+        .map(|_| typed[4..].trim())
         && !host.is_empty()
+        && !host.starts_with('-')
         && !host.contains(char::is_whitespace)
         && !items.iter().any(|i| i.action == Action::Ssh(host.into()))
     {
@@ -172,6 +178,18 @@ mod tests {
                 action: Action::Ssh("pi4".into())
             }
         );
+    }
+
+    #[test]
+    fn a_typed_host_keeps_its_case() {
+        let found = search(&all(), "ssh Admin@nas");
+        assert_eq!(found[0].action, Action::Ssh("Admin@nas".into()));
+    }
+
+    #[test]
+    fn a_typed_host_cannot_be_an_ssh_option() {
+        let found = search(&all(), "ssh -oProxyCommand=x");
+        assert!(found.iter().all(|i| !matches!(i.action, Action::Ssh(_))));
     }
 
     #[test]

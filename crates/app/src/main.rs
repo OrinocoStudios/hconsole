@@ -118,6 +118,7 @@ impl App {
                 Config::default()
             });
         let (notify, notes) = unbounded();
+        let show_agent = !feed.entries.is_empty();
         let mut app = Self {
             shell: std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()),
             home,
@@ -134,7 +135,7 @@ impl App {
             asking: VecDeque::new(),
             busy: false,
             mode: Mode::default(),
-            show_agent: false,
+            show_agent,
             markdown: style::reply(),
             palette: None,
         };
@@ -179,7 +180,7 @@ impl App {
                 self.tabs.push(Tab { target, term });
                 self.select(self.tabs.len() - 1);
             }
-            Err(e) => self.feed.notice(format!("terminal: {e}")),
+            Err(e) => self.notice(format!("terminal: {e}")),
         }
     }
 
@@ -294,8 +295,7 @@ impl App {
             Action::Ssh(host) => self.open(Target::Ssh(host)),
             Action::Profile(profile) => {
                 if self.busy {
-                    self.feed
-                        .notice("el agente está ocupado: cambia cuando termine");
+                    self.notice("el agente está ocupado: cambia cuando termine");
                 } else {
                     self.feed.user(&format!("/cambiar {profile}"));
                     self.ask(Command::Switch(profile));
@@ -303,14 +303,20 @@ impl App {
             }
             Action::NewSession => self.new_session(),
             Action::ToggleAgent => self.show_agent = !self.show_agent,
-            Action::ToggleMode => self.mode = self.mode.toggled(),
+            Action::ToggleMode => return self.toggle_mode(),
         }
         focus
     }
 
     fn toggle_mode(&mut self) -> Task<Message> {
         self.mode = self.mode.toggled();
-        operation::focus(Id::new(EDITOR))
+        self.close_palette()
+    }
+
+    /// A notice the user must see, so the agent area opens to show it.
+    fn notice(&mut self, text: impl Into<String>) {
+        self.feed.notice(text);
+        self.show_agent = true;
     }
 
     fn on_shortcut(&mut self, key: Shortcut) -> Task<Message> {
@@ -419,11 +425,14 @@ impl App {
                 }
                 self.feed.apply(&event);
             }
-            Note::Permission(ask, reply) => self.asking.push_back((ask, reply)),
+            Note::Permission(ask, reply) => {
+                self.asking.push_back((ask, reply));
+                self.show_agent = true;
+            }
             Note::Done(outcome) => {
                 self.busy = false;
                 if let Err(e) = outcome {
-                    self.feed.notice(e);
+                    self.notice(e);
                     // Failed before it came up: the thread is gone, start afresh next time.
                     if self.session.as_ref().is_some_and(|s| s.profile.is_none()) {
                         self.session = None;
@@ -454,11 +463,12 @@ impl App {
         if self.show_agent {
             body = body.push(self.agent());
         }
-        let body = body.push(self.editor());
-        match &self.palette {
-            Some(palette) => stack![body, self.palette_view(palette)].into(),
-            None => body.into(),
+        // Always a stack, so opening the palette keeps the body's widget state.
+        let mut layers = stack![body.push(self.editor())];
+        if let Some(palette) = &self.palette {
+            layers = layers.push(self.palette_view(palette));
         }
+        layers.into()
     }
 
     fn palette_view<'a>(&'a self, palette: &'a Palette) -> Element<'a, Message> {

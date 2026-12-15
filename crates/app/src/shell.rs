@@ -41,20 +41,25 @@ unset _ot_dir _ot_user
 _ot_mark=$ORINOCO_MARK
 unset ORINOCO_MARK
 _ot_running=
+# Percent-encodes `%` and control bytes into REPLY: newlines and tabs
+# survive, and no byte can end a mark early.
+_ot_enc() {
+  setopt localoptions extendedglob
+  REPLY=${1//(#m)[%[:cntrl:]]/%${(l:2::0:)$(( [##16] #MATCH ))}}
+}
 _ot_precmd() {
   local code=$?
   [[ -n $_ot_running ]] && printf '\e]133;D;%s;%s\a' $_ot_mark $code
   _ot_running=
-  printf '\e]7;file://%s%s\a' "$HOST" "${${PWD//\%/%25}// /%20}"
+  _ot_enc $PWD
+  printf '\e]7;file://%s%s\a' "$HOST" "$REPLY"
   # Then clear the screen: what came before is in a card now.
   printf '\e]133;A;%s\a\e[H\e[2J\e[3J' $_ot_mark
 }
 _ot_preexec() {
   _ot_running=1
-  # Percent-encoded: newlines and tabs survive, and no byte ends the mark.
-  setopt localoptions extendedglob
-  printf '\e]133;C;%s;%s\a' $_ot_mark \
-    "${1//(#m)[%[:cntrl:]]/%${(l:2::0:)$(( [##16] #MATCH ))}}"
+  _ot_enc $1
+  printf '\e]133;C;%s;%s\a' $_ot_mark "$REPLY"
 }
 precmd_functions=(_ot_precmd $precmd_functions)
 preexec_functions+=(_ot_preexec)
@@ -206,7 +211,7 @@ exit
         // The working directory (the test's own), with the host before it.
         let cwd = std::env::current_dir().unwrap().display().to_string();
         assert!(out.contains("\x1b]7;file://"), "{out:?}");
-        let path = cwd.replace('%', "%25").replace(' ', "%20");
+        let path = cwd.replace('%', "%25");
         assert!(
             out.contains(&format!("{path}\x07\x1b]133;A;tok\x07\x1b[H")),
             "{out:?}"

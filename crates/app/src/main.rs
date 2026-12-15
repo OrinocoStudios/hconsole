@@ -8,7 +8,7 @@ use std::sync::mpsc::Sender;
 
 use app::action::Action;
 use app::agent::{self, Ask, Command, Note, Reply, Settings};
-use app::attach;
+use app::attach::{self, Attached};
 use app::editor::{self, Mode, Submit};
 use app::feed::{Entry, Feed};
 use app::guard::guard;
@@ -85,12 +85,30 @@ struct Tab {
     waiting: bool,
     /// The user asked to see the live terminal (⌘E).
     shown: bool,
+    /// A block of this tab attached to the next agent prompt.
+    attached: Option<Attached>,
 }
 
 impl Tab {
     /// At the prompt the editor is the input and the live terminal hides.
     fn hides_terminal(&self) -> bool {
-        self.phase == Phase::Prompt && !self.waiting && !self.shown
+        self.at_prompt() && !self.shown
+    }
+
+    /// zsh waits at its prompt, not for the rest of a line.
+    fn at_prompt(&self) -> bool {
+        self.phase == Phase::Prompt && !self.waiting
+    }
+
+    /// The sequence number of each kept block, oldest first.
+    fn numbered(&self) -> impl Iterator<Item = (u64, &Block)> {
+        let first = self.finished - self.blocks.len() as u64;
+        (first..).zip(&self.blocks)
+    }
+
+    fn block(&self, seq: u64) -> Option<&Block> {
+        self.numbered()
+            .find_map(|(at, block)| (at == seq).then_some(block))
     }
 }
 
@@ -109,9 +127,6 @@ struct App {
     next_id: u64,
     feed: Feed,
     prompt: String,
-    /// A block handed to the agent with the next prompt: its label, then
-    /// its text as context.
-    attached: Option<(String, String)>,
     /// Where agent threads send their notes, tagged with their generation.
     notify: UnboundedSender<(u64, Note)>,
     session: Option<Session>,
@@ -190,7 +205,6 @@ impl App {
             next_id: 0,
             feed,
             prompt: String::new(),
-            attached: None,
             notify,
             session: None,
             generation: 0,
@@ -241,6 +255,7 @@ impl App {
                     awaiting: false,
                     waiting: false,
                     shown: false,
+                    attached: None,
                 });
                 self.select(self.tabs.len() - 1);
             }
@@ -252,10 +267,6 @@ impl App {
     /// size when it changes, so a tab shown after the first would keep
     /// iced_term's 80x50 px start size (2x10 cells) without this.
     fn select(&mut self, at: usize) {
-        if at != self.current {
-            // An attached block belongs to the tab it came from.
-            self.attached = None;
-        }
         self.current = at;
         if let (Some(size), Some(tab)) = (self.term_size, self.tabs.get_mut(at)) {
             tab.term.handle(iced_term::Command::ProxyToBackend(
@@ -297,7 +308,7 @@ impl App {
             Message::Prompt(prompt) => self.prompt = prompt,
             Message::Focus => return self.focus_input(),
             Message::Block(seq, action) => return self.on_block(seq, action),
-            Message::Detach => self.attached = None,
+            Message::Detach => self.set_mode(Mode::Agent, None),
             Message::Send => return self.send(),
             Message::CheckSent(id) => {
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.term.id == id) else {
@@ -390,10 +401,8 @@ impl App {
             Action::NewSession => self.new_session(),
             Action::ToggleAgent => self.show_agent = !self.show_agent,
             Action::ToggleMode => {
-                self.mode = self.mode.toggled();
-                if self.mode == Mode::Shell {
-                    self.attached = None;
-                }
+                let attached = self.current_tab_mut().and_then(|t| t.attached.take());
+                self.set_mode(self.mode.toggled(), attached);
             }
             Action::ShowTerminal => {
                 if let Some(tab) = self.tabs.get_mut(self.current) {
@@ -453,25 +462,21 @@ impl App {
             return Task::none();
         }
         let line = std::mem::take(&mut self.prompt);
+        let attached = self.current_tab_mut().and_then(|t| t.attached.take());
         let submitted = match editor::submit(self.mode, &line) {
             // A block alone is a question too: the default one.
-            Submit::Nothing if self.mode == Mode::Agent && self.attached.is_some() => {
-                Submit::Prompt(String::new())
+            Submit::Nothing if attached.is_some() => {
+                Submit::Prompt(attach::DEFAULT_QUESTION.into())
             }
             submitted => submitted,
         };
         let command = match submitted {
             Submit::Shell(bytes) => return self.type_line(bytes),
             Submit::Nothing => return Task::none(),
-            Submit::Prompt(text) => match self.attached.take() {
-                Some((label, context)) => {
-                    let shown = if text.is_empty() {
-                        attach::DEFAULT_QUESTION
-                    } else {
-                        &text
-                    };
-                    self.feed.user(&format!("📎 {label} · {shown}"));
-                    Command::Prompt(attach::prompt(&context, &text))
+            Submit::Prompt(text) => match attached {
+                Some(attached) => {
+                    self.feed.user(&format!("📎 {} · {text}", attached.label));
+                    Command::Prompt(attached.prompt(&text))
                 }
                 None => {
                     self.feed.user(&text);
@@ -504,50 +509,47 @@ impl App {
         after(SENT_GRACE, Message::CheckSent(tab.term.id))
     }
 
+    fn current_tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.current)
+    }
+
+    /// Switches the editor's mode. Only agent mode keeps a block attached,
+    /// to the current tab.
+    fn set_mode(&mut self, mode: Mode, attached: Option<Attached>) {
+        self.mode = mode;
+        let attached = attached.filter(|_| mode == Mode::Agent);
+        if let Some(tab) = self.current_tab_mut() {
+            tab.attached = attached;
+        }
+    }
+
     /// Runs a block card's button.
     fn on_block(&mut self, seq: u64, action: BlockAction) -> Task<Message> {
-        let Some(tab) = self.tabs.get(self.current) else {
-            return Task::none();
-        };
-        let first = tab.finished - tab.blocks.len() as u64;
-        let Some(block) = seq
-            .checked_sub(first)
-            .and_then(|at| tab.blocks.get(at as usize))
+        let Some((tab, block)) = self
+            .tabs
+            .get(self.current)
+            .and_then(|tab| Some((tab, tab.block(seq)?)))
         else {
             return Task::none();
         };
         match action {
-            BlockAction::Copy => iced::clipboard::write(match block.omitted {
-                0 => block.output(),
-                n => format!("… {n} líneas antes\n{}", block.output()),
-            }),
+            BlockAction::Copy => iced::clipboard::write(block.text()),
             BlockAction::Edit => {
                 self.prompt = block.command.clone();
-                self.mode = Mode::Shell;
-                self.attached = None;
+                self.set_mode(Mode::Shell, None);
                 Task::batch([
                     operation::focus(Id::new(EDITOR)),
                     operation::move_cursor_to_end(Id::new(EDITOR)),
                 ])
             }
-            // Busy, or zsh still waits for the rest of a line.
-            BlockAction::Rerun if tab.phase != Phase::Prompt || tab.waiting => {
+            BlockAction::Rerun if !tab.at_prompt() => {
                 self.notice("la terminal está ocupada: repite cuando vuelva el prompt");
                 Task::none()
             }
-            BlockAction::Rerun => {
-                let Submit::Shell(bytes) = editor::submit(Mode::Shell, &block.command) else {
-                    return Task::none();
-                };
-                self.type_line(bytes)
-            }
+            BlockAction::Rerun => self.type_line(editor::shell_line(&block.command)),
             BlockAction::Ask => {
-                let label = match block.command.as_str() {
-                    "" => "salida del shell".to_owned(),
-                    command => command.to_owned(),
-                };
-                self.attached = Some((label, attach::context(block)));
-                self.mode = Mode::Agent;
+                let attached = Attached::new(block);
+                self.set_mode(Mode::Agent, Some(attached));
                 operation::focus(Id::new(EDITOR))
             }
         }
@@ -642,15 +644,9 @@ impl App {
         if let Some(tab) = tab {
             // Rebuilt only when a block finishes, not on every terminal tick.
             let cards = lazy((tab.term.id, tab.finished), |_| {
-                let first = tab.finished - tab.blocks.len() as u64;
-                column(
-                    tab.blocks
-                        .iter()
-                        .zip(first..)
-                        .map(|(b, seq)| block_card(seq, b)),
-                )
-                .spacing(8)
-                .padding([4, 2])
+                column(tab.numbered().map(|(seq, block)| block_card(seq, block)))
+                    .spacing(8)
+                    .padding([4, 2])
             });
             body = body.push(
                 mouse_area(
@@ -859,8 +855,10 @@ impl App {
                 None => t.target.to_string(),
             });
         let status = text(place).size(12).color(style::MUTED);
-        let attached = self.attached.as_ref().map(|(label, _)| {
-            button(text(format!("📎 {label}  ✕")).size(11).color(style::AGENT))
+        let tab = self.tabs.get(self.current);
+        let attached = tab.and_then(|t| t.attached.as_ref()).map(|attached| {
+            let part = |s| text(s).size(11).color(style::AGENT);
+            button(row![part("📎"), part(&attached.label), part("✕")].spacing(6))
                 .padding([2, 8])
                 .style(style::ghost(style::AGENT))
                 .on_press(Message::Detach)
@@ -961,17 +959,17 @@ fn block_card(seq: u64, block: &Block) -> Element<'static, Message> {
             .on_press(Message::Block(seq, action))
     };
     let mut actions = row![action("copiar", BlockAction::Copy)].spacing(2);
-    // The editor holds one line: a multi-line command is only repeated.
-    if !block.command.is_empty() && !block.command.contains('\n') {
-        actions = actions.push(action("editar", BlockAction::Edit));
-    }
     if !block.command.is_empty() {
+        // The editor holds one line: a multi-line command is only repeated.
+        if !block.command.contains('\n') {
+            actions = actions.push(action("editar", BlockAction::Edit));
+        }
         actions = actions.push(action("repetir", BlockAction::Rerun));
     }
     actions = actions.push(action("preguntar", BlockAction::Ask));
     let head: Element<'static, Message> = if block.command.is_empty() {
         row![
-            text("salida del shell")
+            text(attach::label(block).to_owned())
                 .size(11)
                 .color(style::MUTED)
                 .width(Length::Fill),
@@ -995,14 +993,9 @@ fn block_card(seq: u64, block: &Block) -> Element<'static, Message> {
         .align_y(iced::Alignment::Center)
         .into()
     };
-    let hidden = block.omitted;
     let mut output = column![];
-    if hidden > 0 {
-        output = output.push(
-            text(format!("… {hidden} líneas antes"))
-                .size(11)
-                .color(style::MUTED),
-        );
+    if let Some(note) = block.omitted_note() {
+        output = output.push(text(note).size(11).color(style::MUTED));
     }
     // An empty line still takes a line's height.
     let blank = [Run {

@@ -148,16 +148,19 @@ impl Scanner {
     }
 }
 
+/// Text the zsh hooks percent-encoded.
+fn decoded(bytes: &[u8]) -> String {
+    percent_encoding::percent_decode(bytes)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
 /// The mark an OSC body stands for, if it is one of ours.
 fn parse(body: &[u8], token: &[u8]) -> Option<Mark> {
     if let Some(url) = body.strip_prefix(PREFIXES[1]) {
         // `file://<host><path>`: the path starts at the first slash.
         let path = &url[url.iter().position(|&b| b == b'/')?..];
-        return Some(Mark::Cwd(
-            percent_encoding::percent_decode(path)
-                .decode_utf8_lossy()
-                .into_owned(),
-        ));
+        return Some(Mark::Cwd(decoded(path)));
     }
     let (&kind, mut rest) = body.strip_prefix(PREFIXES[0])?.split_first()?;
     if !token.is_empty() {
@@ -171,11 +174,7 @@ fn parse(body: &[u8], token: &[u8]) -> Option<Mark> {
     match kind {
         b'A' => Some(Mark::Prompt),
         // The hook percent-encodes the line, so it may span several.
-        b'C' => Some(Mark::Command(
-            percent_encoding::percent_decode(payload.unwrap_or_default())
-                .decode_utf8_lossy()
-                .into_owned(),
-        )),
+        b'C' => Some(Mark::Command(decoded(payload.unwrap_or_default()))),
         b'D' => Some(Mark::Done(
             payload
                 .map(String::from_utf8_lossy)
@@ -206,12 +205,27 @@ pub struct Block {
 impl Block {
     /// The output as plain text, one line per row.
     pub fn output(&self) -> String {
-        let lines: Vec<String> = self
-            .lines
-            .iter()
-            .map(|line| line.iter().map(|run| run.text.as_str()).collect())
-            .collect();
-        lines.join("\n")
+        let mut text = String::new();
+        for (at, line) in self.lines.iter().enumerate() {
+            if at > 0 {
+                text.push('\n');
+            }
+            line.iter().for_each(|run| text.push_str(&run.text));
+        }
+        text
+    }
+
+    /// Says how many lines were dropped above the kept ones, if any.
+    pub fn omitted_note(&self) -> Option<String> {
+        (self.omitted > 0).then(|| format!("… {} líneas antes", self.omitted))
+    }
+
+    /// The output as text, under a note of the lines dropped above it.
+    pub fn text(&self) -> String {
+        match self.omitted_note() {
+            Some(note) => format!("{note}\n{}", self.output()),
+            None => self.output(),
+        }
     }
 }
 
@@ -538,11 +552,10 @@ mod tests {
     const A: &[u8] = b"\x1b]133;A\x07";
 
     fn text(block: &Block) -> Vec<String> {
-        block
-            .lines
-            .iter()
-            .map(|line| line.iter().map(|r| r.text.as_str()).collect())
-            .collect()
+        if block.lines.is_empty() {
+            return Vec::new();
+        }
+        block.output().split('\n').map(Into::into).collect()
     }
 
     #[test]
@@ -727,6 +740,21 @@ mod tests {
             .finished
             .remove(0);
         assert!(block.lines.is_empty());
+    }
+
+    #[test]
+    fn a_blocks_text_says_what_was_dropped_above_it() {
+        let mut recorder = Recorder::default();
+        recorder.feed(b"\x1b]133;C;seq\x07");
+        for n in 0..=MAX_LINES {
+            recorder.feed(format!("{n}\r\n").as_bytes());
+        }
+        let block = recorder.feed(b"\x1b]133;D;0\x07").finished.remove(0);
+        assert!(
+            block.text().starts_with("… 1 líneas antes\n1\n2\n"),
+            "{}",
+            block.text()
+        );
     }
 
     #[test]

@@ -28,11 +28,16 @@ pub enum Submit {
     Nothing,
 }
 
+/// `line` as typed into a terminal, Return included.
+pub fn shell_line(line: &str) -> Vec<u8> {
+    let mut bytes = line.trim_end_matches(['\r', '\n']).as_bytes().to_vec();
+    bytes.push(b'\r');
+    bytes
+}
+
 pub fn submit(mode: Mode, line: &str) -> Submit {
     if mode == Mode::Shell {
-        let mut bytes = line.trim_end_matches(['\r', '\n']).as_bytes().to_vec();
-        bytes.push(b'\r');
-        return Submit::Shell(bytes);
+        return Submit::Shell(shell_line(line));
     }
     let line = line.trim();
     match line

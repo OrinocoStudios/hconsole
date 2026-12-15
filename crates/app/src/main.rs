@@ -8,7 +8,7 @@ use std::sync::mpsc::Sender;
 
 use app::agent::{self, Ask, Command, Note, Reply, Settings};
 use app::feed::{Entry, Feed};
-use app::setup::{Target, load_config, tab_command};
+use app::setup::{Target, host_session_vars, load_config, tab_command};
 use config::Config;
 use harness::launch::{Dirs, Remote, installed_adapters};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -18,6 +18,10 @@ use iced::{Element, Length, Size, Subscription, Task, window};
 const PANEL_WIDTH: f32 = 420.0;
 
 fn main() -> iced::Result {
+    for name in host_session_vars(std::env::vars().map(|(name, _)| name)) {
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::remove_var(name) };
+    }
     iced::application(App::new, App::update, App::view)
         .title("orinoco-term")
         .window_size(Size {

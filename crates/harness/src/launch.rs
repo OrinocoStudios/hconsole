@@ -92,9 +92,13 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
             if over_ssh {
                 options["disallowedTools"] = json!(CLAUDE_NATIVE_TOOLS);
             }
+            let mut env = claude_account(profile, dirs)?;
+            // claude.ai connectors (Gmail, Slack, …) come with the account,
+            // not the settings: only `[mcps] enabled` may add tools.
+            env.push(("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()));
             LaunchSpec {
                 program: adapter(dirs, "claude-agent-acp"),
-                env: claude_account(profile, dirs)?,
+                env,
                 session_new: json!({
                     "mcpServers": remote(),
                     "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": indexed()}]},
@@ -320,6 +324,18 @@ mod tests {
                 .get("disallowedTools")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn claude_never_loads_the_claude_ai_connectors_of_the_account() {
+        let f = fixture();
+        let s = prepare(
+            &Profile::of(Agent::Claude),
+            &f.dirs,
+            &request(&f, &[], false),
+        )
+        .unwrap();
+        assert_eq!(env(&s, "ENABLE_CLAUDEAI_MCP_SERVERS"), Some("false"));
     }
 
     #[test]

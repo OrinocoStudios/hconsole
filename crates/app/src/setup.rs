@@ -5,6 +5,24 @@ use std::path::Path;
 
 use config::Config;
 
+/// The variables a Claude Code session sets for the programs it starts,
+/// when this app was started from one: the agents and shells it opens must
+/// not think they run inside that session. Started any other way, nothing
+/// is dropped, so the user's own `CLAUDE_CODE_*` settings stay.
+pub fn host_session_vars(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let names: Vec<String> = names.into_iter().collect();
+    if !names.iter().any(|n| n == "CLAUDECODE") {
+        return Vec::new();
+    }
+    let ours = |n: &str| {
+        matches!(n, "CLAUDECODE" | "CLAUDE_PID" | "CLAUDE_EFFORT")
+            || ["CLAUDE_CODE_", "CLAUDE_AGENT_SDK_", "CLAUDE_PREVIEW_"]
+                .iter()
+                .any(|p| n.starts_with(p))
+    };
+    names.into_iter().filter(|n| ours(n)).collect()
+}
+
 /// Where a tab's shell runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -43,6 +61,36 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn names(vars: &[&str]) -> Vec<String> {
+        vars.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn started_inside_a_claude_code_session_its_vars_are_dropped() {
+        let dropped = host_session_vars(names(&[
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_AGENT_SDK_VERSION",
+            "CLAUDE_PID",
+            "CLAUDE_CONFIG_DIR",
+            "HOME",
+        ]));
+        assert_eq!(
+            dropped,
+            names(&[
+                "CLAUDECODE",
+                "CLAUDE_CODE_SESSION_ID",
+                "CLAUDE_AGENT_SDK_VERSION",
+                "CLAUDE_PID",
+            ])
+        );
+    }
+
+    #[test]
+    fn started_outside_one_the_user_claude_vars_stay() {
+        assert!(host_session_vars(names(&["CLAUDE_CODE_USE_BEDROCK", "HOME"])).is_empty());
+    }
 
     #[test]
     fn a_missing_config_is_the_default() {

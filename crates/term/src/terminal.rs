@@ -72,6 +72,11 @@ impl Terminal {
         self.backend.cwd()
     }
 
+    /// How many prompt and command marks the shell has printed.
+    pub fn marks(&self) -> u64 {
+        self.backend.marks()
+    }
+
     pub fn widget_id(&self) -> &iced::widget::Id {
         &self.widget_id
     }

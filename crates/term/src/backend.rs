@@ -146,10 +146,14 @@ impl Backend {
         pty_event_proxy_sender: mpsc::Sender<Event>,
         settings: BackendSettings,
     ) -> Result<Self> {
+        // The shell's hooks sign their marks with it; others are ignored.
+        let token = crate::blocks::new_token();
+        let mut env = settings.env;
+        env.insert(crate::blocks::MARK_ENV.to_owned(), token.clone());
         let pty_config = tty::Options {
             shell: Some(tty::Shell::new(settings.program, settings.args)),
             working_directory: settings.working_directory,
-            env: settings.env,
+            env,
             ..tty::Options::default()
         };
 
@@ -157,7 +161,7 @@ impl Backend {
         let terminal_size = TerminalSize::default();
         let pty = tty::new(&pty_config, terminal_size.into(), id)?;
         let shell = Arc::new(Mutex::new(Shared::default()));
-        let pty = MarkedPty::new(pty, shell.clone())?;
+        let pty = MarkedPty::new(pty, shell.clone(), token.into_bytes())?;
 
         let event_proxy = EventProxy(pty_event_proxy_sender);
 
@@ -205,6 +209,11 @@ impl Backend {
     /// The shell's working directory, once it reported one.
     pub fn cwd(&self) -> Option<String> {
         self.shell().cwd.clone()
+    }
+
+    /// How many prompt and command marks the shell has printed.
+    pub fn marks(&self) -> u64 {
+        self.shell().marks
     }
 
     fn shell(&self) -> std::sync::MutexGuard<'_, Shared> {

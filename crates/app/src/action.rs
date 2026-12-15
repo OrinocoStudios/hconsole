@@ -15,5 +15,8 @@ pub enum Action {
     ToggleAgent,
     /// The editor goes from terminal to agent and back.
     ToggleMode,
+    /// Show the live terminal at the prompt, or hide it again: for a shell
+    /// waiting on input no mark announced (`quote>`, a background job).
+    ShowTerminal,
     Palette,
 }

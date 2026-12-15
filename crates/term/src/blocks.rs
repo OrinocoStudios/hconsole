@@ -57,6 +57,19 @@ pub struct Shared {
     pub blocks: Vec<Block>,
     pub phase: Phase,
     pub cwd: Option<String>,
+    /// Prompt and command marks seen so far: tells whether the shell
+    /// answered a line sent to it.
+    pub marks: u64,
+}
+
+/// The variable that hands the shell its terminal's mark token.
+pub const MARK_ENV: &str = "ORINOCO_MARK";
+
+/// A fresh, unguessable mark token.
+pub fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    format!("{:016x}", hasher.finish())
 }
 
 /// The OSC bodies we read: shell marks and the working directory.
@@ -68,6 +81,10 @@ const MAX_OSC: usize = 4096;
 #[derive(Debug, Default)]
 pub struct Scanner {
     state: State,
+    /// Shell marks must carry it (`133;A;<token>`), so a program or a
+    /// nested shell printing its own marks cannot drive the app. Empty: no
+    /// token field.
+    token: Vec<u8>,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +99,13 @@ enum State {
 }
 
 impl Scanner {
+    pub fn with_token(token: Vec<u8>) -> Self {
+        Self {
+            token,
+            ..Self::default()
+        }
+    }
+
     /// The marks that end in `chunk`, each with the offset just past it.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<(usize, Mark)> {
         let mut marks = Vec::new();
@@ -90,7 +114,7 @@ impl Scanner {
                 // `ESC ]` also starts a new OSC inside an unterminated one.
                 (State::Esc | State::OscEsc(_), b']') => State::Osc(Vec::new()),
                 (State::Osc(body), 0x07) | (State::OscEsc(body), b'\\') => {
-                    marks.extend(parse(&body).map(|mark| (at + 1, mark)));
+                    marks.extend(parse(&body, &self.token).map(|mark| (at + 1, mark)));
                     State::Ground
                 }
                 (State::Osc(body), 0x1b) => State::OscEsc(body),
@@ -115,16 +139,19 @@ impl Scanner {
 }
 
 /// The mark an OSC body stands for, if it is one of ours.
-fn parse(body: &[u8]) -> Option<Mark> {
+fn parse(body: &[u8], token: &[u8]) -> Option<Mark> {
     if let Some(url) = body.strip_prefix(PREFIXES[1]) {
         // `file://<host><path>`: the path starts at the first slash.
         let path = &url[url.iter().position(|&b| b == b'/')?..];
         return Some(Mark::Cwd(percent_decode(path)));
     }
-    let rest = body.strip_prefix(PREFIXES[0])?;
-    let (kind, payload) = match rest.split_first()? {
-        (kind, []) => (*kind, None),
-        (kind, [b';', payload @ ..]) => (*kind, Some(payload)),
+    let (&kind, mut rest) = body.strip_prefix(PREFIXES[0])?.split_first()?;
+    if !token.is_empty() {
+        rest = rest.strip_prefix(b";")?.strip_prefix(token)?;
+    }
+    let (kind, payload) = match (kind, rest) {
+        (kind, []) => (kind, None),
+        (kind, [b';', payload @ ..]) => (kind, Some(payload)),
         _ => return None,
     };
     let payload = payload.map(String::from_utf8_lossy);
@@ -191,32 +218,48 @@ pub struct Recorded {
 }
 
 /// Turns the PTY's output into blocks.
-#[derive(Default)]
 pub struct Recorder {
     scanner: Scanner,
     running: Option<Running>,
-    /// A command ended since the last prompt: its output is in a block, so
-    /// the next prompt may clear the screen. Startup output, and prompts
-    /// after an empty Enter, stay.
-    finished_since_prompt: bool,
+    /// Output outside any command: from start, or from a command's end, to
+    /// the next prompt (.zshrc errors, job notices). The prompt hides the
+    /// live terminal, so it becomes a card of its own.
+    idle: Option<Running>,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::with_token(Vec::new())
+    }
 }
 
 impl Recorder {
+    pub fn with_token(token: Vec<u8>) -> Self {
+        Self {
+            scanner: Scanner::with_token(token),
+            running: None,
+            idle: Some(Running::new(String::new())),
+        }
+    }
+
     pub fn feed(&mut self, chunk: &[u8]) -> Recorded {
         let mut recorded = Recorded::default();
         let mut start = 0;
         for (end, mark) in self.scanner.feed(chunk) {
-            if let Some(running) = &mut self.running {
-                running.feed(&chunk[start..end]);
+            if let Some(open) = self.running.as_mut().or(self.idle.as_mut()) {
+                open.feed(&chunk[start..end]);
             }
             start = end;
             match mark {
                 Mark::Cwd(path) => recorded.cwd = Some(path),
                 Mark::Prompt => {
                     recorded.phase = Some(Phase::Prompt);
-                    if std::mem::take(&mut self.finished_since_prompt) {
-                        recorded.prompt_at = Some(end);
-                    }
+                    // What came before is in a card now: clear it away.
+                    recorded.prompt_at = Some(end);
+                    let idle = self.idle.take().map(|idle| idle.finish(None));
+                    recorded
+                        .finished
+                        .extend(idle.filter(|block| !block.lines.is_empty()));
                 }
                 Mark::Command(command) => {
                     // A command that never ended (ssh, a nested shell) ends here.
@@ -224,18 +267,19 @@ impl Recorder {
                         .finished
                         .extend(self.running.take().map(|r| r.finish(None)));
                     self.running = Some(Running::new(command));
+                    self.idle = None;
                     recorded.phase = Some(Phase::Running);
                 }
                 Mark::Done(exit) => {
                     if let Some(running) = self.running.take() {
                         recorded.finished.push(running.finish(exit));
-                        self.finished_since_prompt = true;
+                        self.idle = Some(Running::new(String::new()));
                     }
                 }
             }
         }
-        if let Some(running) = &mut self.running {
-            running.feed(&chunk[start..]);
+        if let Some(open) = self.running.as_mut().or(self.idle.as_mut()) {
+            open.feed(&chunk[start..]);
         }
         recorded
     }
@@ -356,10 +400,10 @@ pub struct Observer<R> {
 }
 
 impl<R> Observer<R> {
-    pub fn new(inner: R, blocks: Arc<Mutex<Shared>>) -> Self {
+    pub fn new(inner: R, blocks: Arc<Mutex<Shared>>, token: Vec<u8>) -> Self {
         Self {
             inner,
-            recorder: Recorder::default(),
+            recorder: Recorder::with_token(token),
             blocks,
             carry: Vec::new(),
         }
@@ -387,7 +431,10 @@ impl<R: Read> Read for Observer<R> {
         if changed {
             let mut shared = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
             shared.blocks.extend(recorded.finished);
-            shared.phase = recorded.phase.unwrap_or(shared.phase);
+            if let Some(phase) = recorded.phase {
+                shared.phase = phase;
+                shared.marks += 1;
+            }
             shared.cwd = recorded.cwd.or(shared.cwd.take());
         }
         let Some(at) = recorded.prompt_at else {
@@ -425,9 +472,13 @@ mod marked {
     use super::{MarkedPty, Observer, Shared};
 
     impl MarkedPty {
-        pub(crate) fn new(pty: Pty, blocks: Arc<Mutex<Shared>>) -> io::Result<Self> {
+        pub(crate) fn new(
+            pty: Pty,
+            blocks: Arc<Mutex<Shared>>,
+            token: Vec<u8>,
+        ) -> io::Result<Self> {
             // A second handle on the same PTY: reads go through the observer.
-            let reader = Observer::new(pty.file().try_clone()?, blocks);
+            let reader = Observer::new(pty.file().try_clone()?, blocks, token);
             Ok(Self { pty, reader })
         }
     }
@@ -559,17 +610,47 @@ mod tests {
     }
 
     #[test]
-    fn only_a_prompt_after_a_finished_command_clears() {
+    fn output_outside_commands_becomes_a_card_before_the_clear() {
         let mut recorder = Recorder::default();
-        // Startup output (.zshrc errors) and empty Enters stay on screen.
-        assert_eq!(
-            recorder.feed(b"rc error\r\n\x1b]133;A\x07$ ").prompt_at,
-            None
-        );
-        assert_eq!(recorder.feed(A).prompt_at, None);
+        // Startup output (.zshrc errors) would vanish with the hidden prompt.
+        let start = recorder.feed(b"rc error\r\n\x1b]133;A\x07$ ");
+        assert_eq!(start.finished.len(), 1);
+        assert_eq!(start.finished[0].command, "");
+        assert_eq!(text(&start.finished[0]), ["rc error"]);
+        assert_eq!(start.prompt_at, Some(18));
+        // So does a job notice printed between a command and the next prompt.
+        recorder.feed(b"\x1b]133;C;true\x07\x1b]133;D;0\x07[1] done\r\n");
+        let next = recorder.feed(A);
+        assert_eq!(next.finished.len(), 1);
+        assert_eq!(text(&next.finished[0]), ["[1] done"]);
+        assert_eq!(next.prompt_at, Some(A.len()));
+    }
+
+    #[test]
+    fn blank_output_outside_commands_makes_no_card() {
+        let mut recorder = Recorder::default();
+        let recorded = recorder.feed(b"\r\n   \r\n\x1b]133;A\x07");
+        assert!(recorded.finished.is_empty());
         recorder.feed(b"\x1b]133;C;true\x07\x1b]133;D;0\x07");
-        assert_eq!(recorder.feed(A).prompt_at, Some(A.len()));
-        assert_eq!(recorder.feed(A).prompt_at, None);
+        assert!(recorder.feed(A).finished.is_empty());
+    }
+
+    #[test]
+    fn marks_without_this_terminals_token_are_ignored() {
+        // A nested or remote shell's own marks must not drive the app.
+        let marks = Scanner::with_token(b"k".to_vec()).feed(
+            b"\x1b]133;A\x07\x1b]133;A;x\x07\x1b]133;C;kk;no\x07\
+              \x1b]133;A;k\x07\x1b]133;C;k;ls -l\x07\x1b]133;D;k;0\x07",
+        );
+        let marks: Vec<_> = marks.into_iter().map(|(_, mark)| mark).collect();
+        assert_eq!(
+            marks,
+            [
+                Mark::Prompt,
+                Mark::Command("ls -l".into()),
+                Mark::Done(Some(0))
+            ]
+        );
     }
 
     #[test]
@@ -703,7 +784,7 @@ mod tests {
     fn the_observer_clears_the_screen_right_after_a_prompt_mark() {
         let blocks = Arc::new(Mutex::new(Shared::default()));
         let chunk = [RAN, A, b"$ "].concat();
-        let mut observer = Observer::new(Chunks(vec![chunk]), blocks);
+        let mut observer = Observer::new(Chunks(vec![chunk]), blocks, Vec::new());
         let expected = [RAN, A, CLEAR, b"$ "].concat();
         assert_eq!(read_all(&mut observer), expected);
     }
@@ -712,7 +793,7 @@ mod tests {
     fn the_observer_passes_output_through_unchanged() {
         let blocks = Arc::new(Mutex::new(Shared::default()));
         let chunks = vec![b"\x1b]0;t\x07hola".to_vec(), b"\r\n".to_vec()];
-        let mut observer = Observer::new(Chunks(chunks), blocks.clone());
+        let mut observer = Observer::new(Chunks(chunks), blocks.clone(), Vec::new());
         assert_eq!(read_all(&mut observer), b"\x1b]0;t\x07hola\r\n");
         assert!(blocks.lock().unwrap().blocks.is_empty());
     }
@@ -721,7 +802,7 @@ mod tests {
     fn the_observer_shares_the_phase_and_directory() {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let chunk = b"\x1b]7;file://h/tmp\x07\x1b]133;A\x07".to_vec();
-        let mut observer = Observer::new(Chunks(vec![chunk]), shared.clone());
+        let mut observer = Observer::new(Chunks(vec![chunk]), shared.clone(), Vec::new());
         read_all(&mut observer);
         let shared = shared.lock().unwrap();
         assert_eq!(shared.phase, Phase::Prompt);
@@ -735,7 +816,7 @@ mod tests {
             b"\x1b]133;C;false\x07".to_vec(),
             b"\x1b]133;D;1\x07".to_vec(),
         ];
-        let mut observer = Observer::new(Chunks(chunks), blocks.clone());
+        let mut observer = Observer::new(Chunks(chunks), blocks.clone(), Vec::new());
         read_all(&mut observer);
         let blocks = &blocks.lock().unwrap().blocks;
         assert_eq!(blocks.len(), 1);
@@ -749,7 +830,7 @@ mod tests {
     fn the_observer_leaves_room_for_the_clear_in_small_buffers() {
         let blocks = Arc::new(Mutex::new(Shared::default()));
         let chunk = [RAN, A].concat();
-        let mut observer = Observer::new(Chunks(vec![chunk.clone()]), blocks);
+        let mut observer = Observer::new(Chunks(vec![chunk.clone()]), blocks, Vec::new());
         let mut buf = vec![0u8; chunk.len() + CLEAR.len()];
         let n = observer.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], [RAN, A, CLEAR].concat());
@@ -760,7 +841,7 @@ mod tests {
         // Too small to hold the clear: it and what follows come on later reads.
         let blocks = Arc::new(Mutex::new(Shared::default()));
         let chunk = [RAN, A, b"$ "].concat();
-        let mut observer = Observer::new(Chunks(vec![chunk]), blocks);
+        let mut observer = Observer::new(Chunks(vec![chunk]), blocks, Vec::new());
         let mut out = Vec::new();
         let mut buf = vec![0u8; 8];
         loop {

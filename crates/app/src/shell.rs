@@ -36,17 +36,21 @@ unset _ot_dir _ot_user
 
 # Command blocks: A before each prompt, C;<command> as it starts, D;<exit>.
 # OSC 7 tells the app the working directory, since the prompt is hidden.
+# Each mark carries the terminal's token, kept out of the environment so
+# programs cannot copy it; marks without it are ignored.
+_ot_mark=$ORINOCO_MARK
+unset ORINOCO_MARK
 _ot_running=
 _ot_precmd() {
   local code=$?
-  [[ -n $_ot_running ]] && printf '\e]133;D;%s\a' $code
+  [[ -n $_ot_running ]] && printf '\e]133;D;%s;%s\a' $_ot_mark $code
   _ot_running=
   printf '\e]7;file://%s%s\a' "$HOST" "${${PWD//\%/%25}// /%20}"
-  printf '\e]133;A\a'
+  printf '\e]133;A;%s\a' $_ot_mark
 }
 _ot_preexec() {
   _ot_running=1
-  printf '\e]133;C;%s\a' "${1//[[:cntrl:]]/ }"
+  printf '\e]133;C;%s;%s\a' $_ot_mark "${1//[[:cntrl:]]/ }"
 }
 precmd_functions=(_ot_precmd $precmd_functions)
 preexec_functions+=(_ot_preexec)
@@ -134,6 +138,7 @@ mod tests {
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
             .env("ZDOTDIR", dir)
+            .env(iced_term::blocks::MARK_ENV, "tok")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -148,23 +153,39 @@ mod tests {
     }
 
     #[test]
+    fn commands_cannot_read_the_mark_token() {
+        let (_state, dir) = hooks();
+        let home = tempfile::tempdir().unwrap();
+        let out = zsh(
+            home.path(),
+            &dir,
+            "echo \"[$ORINOCO_MARK]\"\nenv | grep -c ORINOCO_MARK\nexit\n",
+        );
+        assert!(out.contains("[]\n"), "{out:?}");
+        assert!(out.contains("\x070\n"), "{out:?}");
+    }
+
+    #[test]
     fn a_real_zsh_marks_each_command_after_the_users_rc() {
         let (_state, dir) = hooks();
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join(".zshrc"), "PS1='$ '\necho rc-loaded\n").unwrap();
         let out = zsh(home.path(), &dir, "echo hola\nfalse\nexit\n");
         assert!(out.contains("rc-loaded"), "{out:?}");
-        assert!(out.contains("\x1b]133;C;echo hola\x07hola"), "{out:?}");
-        assert!(out.contains("\x1b]133;D;0\x07"), "{out:?}");
+        assert!(out.contains("\x1b]133;C;tok;echo hola\x07hola"), "{out:?}");
+        assert!(out.contains("\x1b]133;D;tok;0\x07"), "{out:?}");
         assert!(
-            out.contains("\x1b]133;C;false\x07\x1b]133;D;1\x07"),
+            out.contains("\x1b]133;C;tok;false\x07\x1b]133;D;tok;1\x07"),
             "{out:?}"
         );
         // The working directory (the test's own), with the host before it.
         let cwd = std::env::current_dir().unwrap().display().to_string();
         assert!(out.contains("\x1b]7;file://"), "{out:?}");
         let path = cwd.replace('%', "%25").replace(' ', "%20");
-        assert!(out.contains(&format!("{path}\x07\x1b]133;A")), "{out:?}");
+        assert!(
+            out.contains(&format!("{path}\x07\x1b]133;A;tok\x07")),
+            "{out:?}"
+        );
     }
 
     #[test]

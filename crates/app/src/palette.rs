@@ -23,6 +23,7 @@ pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
             "Mostrar u ocultar tarjetas del agente".into(),
             Action::ToggleAgent,
         ),
+        item("Mostrar u ocultar la terminal".into(), Action::ShowTerminal),
     ];
     items.extend(hosts.iter().map(|h| ssh(h)));
     items.extend(

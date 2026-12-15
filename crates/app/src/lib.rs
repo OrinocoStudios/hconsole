@@ -3,6 +3,7 @@
 
 pub mod action;
 pub mod agent;
+pub mod attach;
 pub mod editor;
 pub mod feed;
 pub mod guard;

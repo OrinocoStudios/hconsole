@@ -8,6 +8,7 @@ use std::sync::mpsc::Sender;
 
 use app::action::Action;
 use app::agent::{self, Ask, Command, Note, Reply, Settings};
+use app::attach;
 use app::editor::{self, Mode, Submit};
 use app::feed::{Entry, Feed};
 use app::guard::guard;
@@ -29,6 +30,19 @@ const EDITOR: &str = "editor";
 const PALETTE: &str = "palette";
 /// Where the app keeps its own files, under the user's home.
 const STATE: &str = ".local/state/orinoco-term";
+/// A block card's buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockAction {
+    /// Its output to the clipboard.
+    Copy,
+    /// Its command into the editor, to change and run again.
+    Edit,
+    /// Its command, typed again at the prompt.
+    Rerun,
+    /// Attach it to the next agent prompt.
+    Ask,
+}
+
 /// How long a line sent at the prompt has to get its mark.
 const SENT_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 /// The most blocks a tab keeps; older ones are dropped.
@@ -95,6 +109,9 @@ struct App {
     next_id: u64,
     feed: Feed,
     prompt: String,
+    /// A block handed to the agent with the next prompt: its label, then
+    /// its text as context.
+    attached: Option<(String, String)>,
     /// Where agent threads send their notes, tagged with their generation.
     notify: UnboundedSender<(u64, Note)>,
     session: Option<Session>,
@@ -133,6 +150,10 @@ enum Message {
     CheckSent(u64),
     /// A click on the block cards: typing goes back to where it belongs.
     Focus,
+    /// A button on block `seq` of the current tab.
+    Block(u64, BlockAction),
+    /// Drop the block attached to the next prompt.
+    Detach,
     Send,
     Agent(u64, Note),
     Answer(Option<String>),
@@ -169,6 +190,7 @@ impl App {
             next_id: 0,
             feed,
             prompt: String::new(),
+            attached: None,
             notify,
             session: None,
             generation: 0,
@@ -270,6 +292,8 @@ impl App {
             }
             Message::Prompt(prompt) => self.prompt = prompt,
             Message::Focus => return self.focus_input(),
+            Message::Block(seq, action) => return self.on_block(seq, action),
+            Message::Detach => self.attached = None,
             Message::Send => return self.send(),
             Message::CheckSent(id) => {
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.term.id == id) else {
@@ -420,27 +444,31 @@ impl App {
             return Task::none();
         }
         let line = std::mem::take(&mut self.prompt);
-        let command = match editor::submit(self.mode, &line) {
-            Submit::Shell(bytes) => {
-                let Some(tab) = self.tabs.get_mut(self.current) else {
-                    return Task::none();
-                };
-                tab.term.handle(iced_term::Command::ProxyToBackend(
-                    iced_term::BackendCommand::Write(bytes),
-                ));
-                if tab.phase != Phase::Prompt {
-                    return Task::none();
-                }
-                // A command or an empty Enter answers with a mark at once;
-                // silence means zsh waits for more of the line.
-                tab.awaiting = true;
-                return after(SENT_GRACE, Message::CheckSent(tab.term.id));
+        let submitted = match editor::submit(self.mode, &line) {
+            // A block alone is a question too: the default one.
+            Submit::Nothing if self.mode == Mode::Agent && self.attached.is_some() => {
+                Submit::Prompt(String::new())
             }
+            submitted => submitted,
+        };
+        let command = match submitted {
+            Submit::Shell(bytes) => return self.type_line(bytes),
             Submit::Nothing => return Task::none(),
-            Submit::Prompt(text) => {
-                self.feed.user(&text);
-                Command::Prompt(text)
-            }
+            Submit::Prompt(text) => match self.attached.take() {
+                Some((label, context)) => {
+                    let shown = if text.is_empty() {
+                        attach::DEFAULT_QUESTION
+                    } else {
+                        &text
+                    };
+                    self.feed.user(&format!("📎 {label} · {shown}"));
+                    Command::Prompt(attach::prompt(&context, &text))
+                }
+                None => {
+                    self.feed.user(&text);
+                    Command::Prompt(text)
+                }
+            },
             Submit::Switch(profile) => {
                 self.switch(profile);
                 return Task::none();
@@ -448,6 +476,67 @@ impl App {
         };
         self.ask(command);
         Task::none()
+    }
+
+    /// Types `bytes` into the current tab's shell, as if at its prompt.
+    fn type_line(&mut self, bytes: Vec<u8>) -> Task<Message> {
+        let Some(tab) = self.tabs.get_mut(self.current) else {
+            return Task::none();
+        };
+        tab.term.handle(iced_term::Command::ProxyToBackend(
+            iced_term::BackendCommand::Write(bytes),
+        ));
+        if tab.phase != Phase::Prompt {
+            return Task::none();
+        }
+        // A command or an empty Enter answers with a mark at once;
+        // silence means zsh waits for more of the line.
+        tab.awaiting = true;
+        after(SENT_GRACE, Message::CheckSent(tab.term.id))
+    }
+
+    /// Runs a block card's button.
+    fn on_block(&mut self, seq: u64, action: BlockAction) -> Task<Message> {
+        let Some(tab) = self.tabs.get(self.current) else {
+            return Task::none();
+        };
+        let first = tab.finished - tab.blocks.len() as u64;
+        let Some(block) = seq
+            .checked_sub(first)
+            .and_then(|at| tab.blocks.get(at as usize))
+        else {
+            return Task::none();
+        };
+        match action {
+            BlockAction::Copy => iced::clipboard::write(block.output()),
+            BlockAction::Edit => {
+                self.prompt = block.command.clone();
+                self.mode = Mode::Shell;
+                Task::batch([
+                    operation::focus(Id::new(EDITOR)),
+                    operation::move_cursor_to_end(Id::new(EDITOR)),
+                ])
+            }
+            BlockAction::Rerun if !tab.hides_terminal() => {
+                self.notice("la terminal está ocupada: repite cuando vuelva el prompt");
+                Task::none()
+            }
+            BlockAction::Rerun => {
+                let Submit::Shell(bytes) = editor::submit(Mode::Shell, &block.command) else {
+                    return Task::none();
+                };
+                self.type_line(bytes)
+            }
+            BlockAction::Ask => {
+                let label = match block.command.as_str() {
+                    "" => "salida del shell".to_owned(),
+                    command => command.to_owned(),
+                };
+                self.attached = Some((label, attach::context(block)));
+                self.mode = Mode::Agent;
+                operation::focus(Id::new(EDITOR))
+            }
+        }
     }
 
     /// Sends `command` to the agent session, starting one if needed.
@@ -539,9 +628,15 @@ impl App {
         if let Some(tab) = tab {
             // Rebuilt only when a block finishes, not on every terminal tick.
             let cards = lazy((tab.term.id, tab.finished), |_| {
-                column(tab.blocks.iter().map(block_card))
-                    .spacing(8)
-                    .padding([4, 2])
+                let first = tab.finished - tab.blocks.len() as u64;
+                column(
+                    tab.blocks
+                        .iter()
+                        .zip(first..)
+                        .map(|(b, seq)| block_card(seq, b)),
+                )
+                .spacing(8)
+                .padding([4, 2])
             });
             body = body.push(
                 mouse_area(
@@ -750,7 +845,16 @@ impl App {
                 None => t.target.to_string(),
             });
         let status = text(place).size(12).color(style::MUTED);
-        let line = row![chip, input, status]
+        let attached = self.attached.as_ref().map(|(label, _)| {
+            button(text(format!("📎 {label}  ✕")).size(11).color(style::AGENT))
+                .padding([2, 8])
+                .style(style::ghost(style::AGENT))
+                .on_press(Message::Detach)
+        });
+        let line = row![chip]
+            .push(attached)
+            .push(input)
+            .push(status)
             .spacing(8)
             .align_y(iced::Alignment::Center);
         let keys = text(
@@ -829,15 +933,36 @@ fn card(entry: &Entry) -> Element<'_, Message> {
 }
 
 /// A finished command: its line, how it ended and what it printed.
-fn block_card(block: &Block) -> Element<'static, Message> {
+fn block_card(seq: u64, block: &Block) -> Element<'static, Message> {
     let (status, color) = match block.exit {
         Some(0) => ("0".to_owned(), style::OK),
         Some(code) => (code.to_string(), style::FAIL),
         None => ("·".to_owned(), style::MUTED),
     };
     // Output outside any command (.zshrc, job notices) has no line or code.
+    let action = |label: &'static str, action| {
+        button(text(label).size(11).color(style::MUTED))
+            .padding([1, 6])
+            .style(style::ghost(style::MUTED))
+            .on_press(Message::Block(seq, action))
+    };
+    let mut actions = row![action("copiar", BlockAction::Copy)].spacing(2);
+    if !block.command.is_empty() {
+        actions = actions
+            .push(action("editar", BlockAction::Edit))
+            .push(action("repetir", BlockAction::Rerun));
+    }
+    actions = actions.push(action("preguntar", BlockAction::Ask));
     let head: Element<'static, Message> = if block.command.is_empty() {
-        text("salida del shell").size(11).color(style::MUTED).into()
+        row![
+            text("salida del shell")
+                .size(11)
+                .color(style::MUTED)
+                .width(Length::Fill),
+            actions,
+        ]
+        .align_y(iced::Alignment::Center)
+        .into()
     } else {
         row![
             text("❯").size(13).color(style::ACCENT),
@@ -845,6 +970,7 @@ fn block_card(block: &Block) -> Element<'static, Message> {
                 .size(13)
                 .font(style::MONO)
                 .width(Length::Fill),
+            actions,
             container(text(status).size(11))
                 .padding([1, 6])
                 .style(style::chip(color)),

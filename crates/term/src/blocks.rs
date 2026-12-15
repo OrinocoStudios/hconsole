@@ -197,6 +197,18 @@ pub struct Block {
     pub omitted: usize,
 }
 
+impl Block {
+    /// The output as plain text, one line per row.
+    pub fn output(&self) -> String {
+        let lines: Vec<String> = self
+            .lines
+            .iter()
+            .map(|line| line.iter().map(|run| run.text.as_str()).collect())
+            .collect();
+        lines.join("\n")
+    }
+}
+
 /// What one chunk of output produced.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Recorded {
@@ -709,6 +721,14 @@ mod tests {
             .finished
             .remove(0);
         assert!(block.lines.is_empty());
+    }
+
+    #[test]
+    fn a_blocks_output_is_its_lines_as_plain_text() {
+        let mut recorder = Recorder::default();
+        recorder.feed(b"\x1b]133;C;make\x07ok \x1b[31mfail\x1b[0m\r\n\r\nend\r\n");
+        let block = recorder.feed(b"\x1b]133;D;1\x07").finished.remove(0);
+        assert_eq!(block.output(), "ok fail\n\nend");
     }
 
     #[test]

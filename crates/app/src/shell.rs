@@ -51,7 +51,10 @@ _ot_precmd() {
 }
 _ot_preexec() {
   _ot_running=1
-  printf '\e]133;C;%s;%s\a' $_ot_mark "${1//[[:cntrl:]]/ }"
+  # Percent-encoded: newlines and tabs survive, and no byte ends the mark.
+  setopt localoptions extendedglob
+  printf '\e]133;C;%s;%s\a' $_ot_mark \
+    "${1//(#m)[%[:cntrl:]]/%${(l:2::0:)$(( [##16] #MATCH ))}}"
 }
 precmd_functions=(_ot_precmd $precmd_functions)
 preexec_functions+=(_ot_preexec)
@@ -166,6 +169,25 @@ mod tests {
         );
         assert!(out.contains("[]\n"), "{out:?}");
         assert!(out.contains("\x070\n"), "{out:?}");
+    }
+
+    #[test]
+    fn a_command_line_reaches_the_mark_whole() {
+        let (_state, dir) = hooks();
+        let home = tempfile::tempdir().unwrap();
+        let out = zsh(
+            home.path(),
+            &dir,
+            "echo 'a\tb
+c' 50%
+exit
+",
+        );
+        // Percent-encoded: a later repeat types back the very same line.
+        assert!(
+            out.contains("\x1b]133;C;tok;echo 'a%09b%0Ac' 50%25\x07"),
+            "{out:?}"
+        );
     }
 
     #[test]

@@ -252,6 +252,10 @@ impl App {
     /// size when it changes, so a tab shown after the first would keep
     /// iced_term's 80x50 px start size (2x10 cells) without this.
     fn select(&mut self, at: usize) {
+        if at != self.current {
+            // An attached block belongs to the tab it came from.
+            self.attached = None;
+        }
         self.current = at;
         if let (Some(size), Some(tab)) = (self.term_size, self.tabs.get_mut(at)) {
             tab.term.handle(iced_term::Command::ProxyToBackend(
@@ -385,7 +389,12 @@ impl App {
             Action::Profile(profile) => self.switch(profile),
             Action::NewSession => self.new_session(),
             Action::ToggleAgent => self.show_agent = !self.show_agent,
-            Action::ToggleMode => self.mode = self.mode.toggled(),
+            Action::ToggleMode => {
+                self.mode = self.mode.toggled();
+                if self.mode == Mode::Shell {
+                    self.attached = None;
+                }
+            }
             Action::ShowTerminal => {
                 if let Some(tab) = self.tabs.get_mut(self.current) {
                     tab.shown = !tab.shown;
@@ -508,16 +517,21 @@ impl App {
             return Task::none();
         };
         match action {
-            BlockAction::Copy => iced::clipboard::write(block.output()),
+            BlockAction::Copy => iced::clipboard::write(match block.omitted {
+                0 => block.output(),
+                n => format!("… {n} líneas antes\n{}", block.output()),
+            }),
             BlockAction::Edit => {
                 self.prompt = block.command.clone();
                 self.mode = Mode::Shell;
+                self.attached = None;
                 Task::batch([
                     operation::focus(Id::new(EDITOR)),
                     operation::move_cursor_to_end(Id::new(EDITOR)),
                 ])
             }
-            BlockAction::Rerun if !tab.hides_terminal() => {
+            // Busy, or zsh still waits for the rest of a line.
+            BlockAction::Rerun if tab.phase != Phase::Prompt || tab.waiting => {
                 self.notice("la terminal está ocupada: repite cuando vuelva el prompt");
                 Task::none()
             }
@@ -947,10 +961,12 @@ fn block_card(seq: u64, block: &Block) -> Element<'static, Message> {
             .on_press(Message::Block(seq, action))
     };
     let mut actions = row![action("copiar", BlockAction::Copy)].spacing(2);
+    // The editor holds one line: a multi-line command is only repeated.
+    if !block.command.is_empty() && !block.command.contains('\n') {
+        actions = actions.push(action("editar", BlockAction::Edit));
+    }
     if !block.command.is_empty() {
-        actions = actions
-            .push(action("editar", BlockAction::Edit))
-            .push(action("repetir", BlockAction::Rerun));
+        actions = actions.push(action("repetir", BlockAction::Rerun));
     }
     actions = actions.push(action("preguntar", BlockAction::Ask));
     let head: Element<'static, Message> = if block.command.is_empty() {

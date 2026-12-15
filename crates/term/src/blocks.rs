@@ -168,12 +168,18 @@ fn parse(body: &[u8], token: &[u8]) -> Option<Mark> {
         (kind, [b';', payload @ ..]) => (kind, Some(payload)),
         _ => return None,
     };
-    let payload = payload.map(String::from_utf8_lossy);
     match kind {
         b'A' => Some(Mark::Prompt),
-        b'C' => Some(Mark::Command(payload.unwrap_or_default().into_owned())),
+        // The hook percent-encodes the line, so it may span several.
+        b'C' => Some(Mark::Command(
+            percent_encoding::percent_decode(payload.unwrap_or_default())
+                .decode_utf8_lossy()
+                .into_owned(),
+        )),
         b'D' => Some(Mark::Done(
-            payload.and_then(|code| code.trim().parse().ok()),
+            payload
+                .map(String::from_utf8_lossy)
+                .and_then(|code| code.trim().parse().ok()),
         )),
         _ => None,
     }
@@ -721,6 +727,12 @@ mod tests {
             .finished
             .remove(0);
         assert!(block.lines.is_empty());
+    }
+
+    #[test]
+    fn a_command_mark_is_percent_decoded() {
+        let marks = Scanner::default().feed(b"\x1b]133;C;ls \\%0A/tmp 50%25\x07");
+        assert_eq!(marks, vec![(26, Mark::Command("ls \\\n/tmp 50%".into()))]);
     }
 
     #[test]

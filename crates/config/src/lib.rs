@@ -73,6 +73,10 @@ pub struct RelayConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub default: Agent,
+    /// Claude's permission mode: `default` asks before every write or
+    /// command, `auto` lets a classifier approve the safe ones. Unset keeps
+    /// the adapter's choice (`auto`).
+    pub claude_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -146,6 +150,13 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert_eq!(names, ["codex", "claude-2"]);
+    }
+
+    #[test]
+    fn claude_mode_is_read_and_absent_by_default() {
+        let config = Config::from_toml("[agent]\nclaude_mode = \"default\"\n").unwrap();
+        assert_eq!(config.agent.claude_mode.as_deref(), Some("default"));
+        assert_eq!(Config::default().agent.claude_mode, None);
     }
 
     #[test]

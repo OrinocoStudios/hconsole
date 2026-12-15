@@ -32,6 +32,7 @@ struct Script {
     fail_auth: bool,
     fail_load: bool,
     no_session_id: bool,
+    mode: Option<String>,
 }
 
 /// Every message a fake agent received, by profile.
@@ -45,6 +46,7 @@ struct Fakes {
 impl Launcher for Fakes {
     fn launch(&self, profile: &Profile, handler: Arc<dyn Handler>) -> io::Result<Launched> {
         let script = self.scripts[&profile.name].clone();
+        let mode = script.mode.clone();
         let (client_in, mut agent_out) = pipe()?;
         let (agent_in, client_out) = pipe()?;
         let (name, logs) = (profile.name.clone(), self.logs.clone());
@@ -72,6 +74,7 @@ impl Launcher for Fakes {
             spec: LaunchSpec {
                 auth_method: Some("login".into()),
                 session_new: json!({"mcpServers": [], "_meta": {"from": profile.name}}),
+                mode,
                 ..LaunchSpec::default()
             },
         })
@@ -103,6 +106,7 @@ fn answer(
         "authenticate" => Ok(json!({})),
         "session/new" if script.no_session_id => Ok(json!({})),
         "session/new" => Ok(json!({"sessionId": format!("s-{name}")})),
+        "session/set_mode" => Ok(json!({})),
         "session/load" if script.fail_load => {
             Err(json!({"code": -32002, "message": "no such session"}))
         }
@@ -209,6 +213,25 @@ fn sets_the_session_up_as_the_launch_asks() {
     assert_eq!(sent(&run, "a", "authenticate")[0]["methodId"], "login");
     let init = &sent(&run, "a", "initialize")[0];
     assert_eq!(init["clientCapabilities"]["terminal"], false);
+}
+
+#[test]
+fn a_launch_with_a_mode_sets_it_on_the_new_session() {
+    let script = Script {
+        mode: Some("default".into()),
+        ..Script::default()
+    };
+    let run = start(&[("claude", Agent::Claude, script)]).unwrap();
+    assert_eq!(
+        sent(&run, "claude", "session/set_mode"),
+        vec![json!({"sessionId": "s-claude", "modeId": "default"})]
+    );
+}
+
+#[test]
+fn without_a_mode_the_agent_keeps_its_own() {
+    let run = start(&[("claude", Agent::Claude, Script::default())]).unwrap();
+    assert!(sent(&run, "claude", "session/set_mode").is_empty());
 }
 
 #[test]

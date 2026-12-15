@@ -74,6 +74,7 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         .and_then(|path| std::fs::read_to_string(home::expand(path, &dirs.user_home)).ok())
         .unwrap_or_default();
     let Config {
+        agent: agent_config,
         skills: skills_config,
         mcps,
         ..
@@ -92,6 +93,7 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
             disabled_skills: &skills_config.disabled,
             enabled_mcps: &mcps.enabled,
             grok_process_plugins: grok_plugins,
+            claude_mode: agent_config.claude_mode.as_deref(),
             remote: remote.clone(),
         };
         let spec = prepare(profile, &dirs, &request)?;

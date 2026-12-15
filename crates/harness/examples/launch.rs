@@ -42,6 +42,7 @@ fn main() {
         disabled_skills: &list("DISABLED"),
         enabled_mcps: &list("ENABLED_MCPS"),
         grok_process_plugins: &harness::grok_home::process_plugins(&inspect),
+        claude_mode: None,
         remote: None,
     };
     let profile = Profile {

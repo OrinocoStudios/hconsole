@@ -305,6 +305,12 @@ fn open(
             .ok_or_else(|| RpcError::new(-32603, "session/new gave no sessionId"))?
             .to_owned(),
     };
+    if let Some(mode) = &spec.mode {
+        connection.request(
+            "session/set_mode",
+            json!({"sessionId": session_id, "modeId": mode}),
+        )?;
+    }
     let live = Live {
         profile: profile.clone(),
         connection,

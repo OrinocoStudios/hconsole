@@ -61,6 +61,7 @@ fn main() {
             disabled_skills: &[],
             enabled_mcps: &[],
             grok_process_plugins: &[],
+            claude_mode: None,
             remote: remote.clone(),
         };
         let spec = prepare(profile, &dirs, &request)?;

@@ -51,6 +51,9 @@ pub struct Request<'a> {
     pub enabled_mcps: &'a [String],
     /// Grok plugins that start processes (see [`crate::grok_home::process_plugins`]).
     pub grok_process_plugins: &'a [String],
+    /// Claude's permission mode (`default`, `auto`, …); `None` keeps the
+    /// adapter's, which is `auto`.
+    pub claude_mode: Option<&'a str>,
     /// Remote tools for an SSH session. Grok needs none: it routes its own
     /// file and terminal calls through the ACP client.
     pub remote: Option<Remote>,
@@ -65,6 +68,9 @@ pub struct LaunchSpec {
     pub auth_method: Option<String>,
     /// Fields merged into the `session/new` params.
     pub session_new: Value,
+    /// ACP session mode to set once the session is open; `None` keeps the
+    /// agent's own.
+    pub mode: Option<String>,
 }
 
 pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<LaunchSpec> {
@@ -104,6 +110,7 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
                     "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": indexed()}]},
                     "_meta": {"claudeCode": {"options": options}},
                 }),
+                mode: request.claude_mode.map(str::to_owned),
                 ..LaunchSpec::default()
             }
         }
@@ -141,6 +148,7 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
                 env: vec![("GROK_HOME".into(), home.display().to_string())],
                 auth_method: Some("grok.com".into()),
                 session_new: json!({ "mcpServers": [] }),
+                ..LaunchSpec::default()
             }
         }
     })
@@ -282,6 +290,7 @@ mod tests {
             disabled_skills: disabled,
             enabled_mcps: &[],
             grok_process_plugins: &[],
+            claude_mode: None,
             remote: remote.then(|| Remote {
                 program: PathBuf::from("/bin/orinoco-remote"),
                 host: "homelab".into(),
@@ -324,6 +333,17 @@ mod tests {
                 .get("disallowedTools")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn claude_starts_in_the_configured_mode_and_codex_in_its_own() {
+        let f = fixture();
+        let mut r = request(&f, &[], false);
+        r.claude_mode = Some("default");
+        let claude = prepare(&Profile::of(Agent::Claude), &f.dirs, &r).unwrap();
+        let codex = prepare(&Profile::of(Agent::Codex), &f.dirs, &r).unwrap();
+        assert_eq!(claude.mode.as_deref(), Some("default"));
+        assert_eq!(codex.mode, None);
     }
 
     #[test]

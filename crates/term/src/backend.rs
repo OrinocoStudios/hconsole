@@ -1,8 +1,7 @@
 use crate::actions::Action;
+use crate::blocks::{Block, MarkedPty};
 use crate::settings::BackendSettings;
-use alacritty_terminal::event::{
-    Event, EventListener, Notify, OnResize, WindowSize,
-};
+use alacritty_terminal::event::{Event, EventListener, Notify, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Direction, Line, Point, Side};
@@ -19,7 +18,7 @@ use std::borrow::Cow;
 use std::cmp::min;
 use std::io::Result;
 use std::ops::{Index, RangeInclusive};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::mpsc;
 
 const URL_REGEX: &str = r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#;
@@ -133,6 +132,8 @@ impl From<TerminalSize> for WindowSize {
 
 pub struct Backend {
     term: Arc<FairMutex<Term<EventProxy>>>,
+    /// Commands the shell finished since the app last asked.
+    blocks: Arc<Mutex<Vec<Block>>>,
     size: TerminalSize,
     notifier: Notifier,
     last_content: RenderableContent,
@@ -155,6 +156,8 @@ impl Backend {
         let config = term::Config::default();
         let terminal_size = TerminalSize::default();
         let pty = tty::new(&pty_config, terminal_size.into(), id)?;
+        let blocks = Arc::new(Mutex::new(Vec::new()));
+        let pty = MarkedPty::new(pty, blocks.clone())?;
 
         let event_proxy = EventProxy(pty_event_proxy_sender);
 
@@ -173,8 +176,7 @@ impl Backend {
 
         let term = Arc::new(FairMutex::new(term));
 
-        let pty_event_loop =
-            EventLoop::new(term.clone(), event_proxy, pty, false, false)?;
+        let pty_event_loop = EventLoop::new(term.clone(), event_proxy, pty, false, false)?;
 
         let notifier = Notifier(pty_event_loop.channel());
 
@@ -182,11 +184,18 @@ impl Backend {
 
         Ok(Self {
             term: term.clone(),
+            blocks,
             size: terminal_size,
             notifier,
             last_content: initial_content,
             url_regex: RegexSearch::new(URL_REGEX).expect("invalid url regexp"),
         })
+    }
+
+    /// Takes the commands the shell finished since the last call.
+    pub fn take_blocks(&self) -> Vec<Block> {
+        let mut blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *blocks)
     }
 
     pub fn handle(&mut self, cmd: Command) -> Action {
@@ -198,38 +207,36 @@ impl Backend {
                 match event {
                     Event::Exit => {
                         action = Action::Shutdown;
-                    },
+                    }
                     Event::Title(title) => {
                         action = Action::ChangeTitle(title);
-                    },
-                    Event::PtyWrite(pty) => {
-                        self.notifier.notify(pty.into_bytes())
-                    },
-                    _ => {},
+                    }
+                    Event::PtyWrite(pty) => self.notifier.notify(pty.into_bytes()),
+                    _ => {}
                 };
-            },
+            }
             Command::Write(input) => {
                 self.write(input);
                 term.scroll_display(Scroll::Bottom);
-            },
+            }
             Command::Scroll(delta) => {
                 self.scroll(&mut term, delta);
-            },
+            }
             Command::Resize(layout_size, font_measure) => {
                 self.resize(&mut term, layout_size, font_measure);
-            },
+            }
             Command::SelectStart(selection_type, (x, y)) => {
                 self.start_selection(&mut term, selection_type, x, y);
-            },
+            }
             Command::SelectUpdate((x, y)) => {
                 self.update_selection(&mut term, x, y);
-            },
+            }
             Command::ProcessLink(link_action, point) => {
                 self.process_link_action(&term, link_action, point);
-            },
+            }
             Command::MouseReport(button, modifiers, point, pressed) => {
                 self.process_mouse_report(button, modifiers, point, pressed);
-            },
+            }
         };
 
         action
@@ -243,18 +250,15 @@ impl Backend {
     ) {
         match link_action {
             LinkAction::Hover => {
-                self.last_content.hovered_hyperlink = self.regex_match_at(
-                    terminal,
-                    point,
-                    &mut self.url_regex.clone(),
-                );
-            },
+                self.last_content.hovered_hyperlink =
+                    self.regex_match_at(terminal, point, &mut self.url_regex.clone());
+            }
             LinkAction::Clear => {
                 self.last_content.hovered_hyperlink = None;
-            },
+            }
             LinkAction::Open => {
                 self.open_link();
-            },
+            }
         };
     }
 
@@ -296,20 +300,14 @@ impl Backend {
         }
 
         match MouseMode::from(self.last_content.terminal_mode) {
-            MouseMode::Sgr => {
-                self.sgr_mouse_report(point, button as u8 + mods, pressed)
-            },
+            MouseMode::Sgr => self.sgr_mouse_report(point, button as u8 + mods, pressed),
             MouseMode::Normal(is_utf8) => {
                 if pressed {
-                    self.normal_mouse_report(
-                        point,
-                        button as u8 + mods,
-                        is_utf8,
-                    )
+                    self.normal_mouse_report(point, button as u8 + mods, is_utf8)
                 } else {
                     self.normal_mouse_report(point, 3 + mods, is_utf8)
                 }
-            },
+            }
         }
     }
 
@@ -366,12 +364,7 @@ impl Backend {
         x: f32,
         y: f32,
     ) {
-        let location = Self::selection_point(
-            x,
-            y,
-            &self.size,
-            terminal.grid().display_offset(),
-        );
+        let location = Self::selection_point(x, y, &self.size, terminal.grid().display_offset());
         terminal.selection = Some(Selection::new(
             selection_type,
             location,
@@ -379,16 +372,10 @@ impl Backend {
         ));
     }
 
-    fn update_selection(
-        &mut self,
-        terminal: &mut Term<EventProxy>,
-        x: f32,
-        y: f32,
-    ) {
+    fn update_selection(&mut self, terminal: &mut Term<EventProxy>, x: f32, y: f32) {
         let display_offset = terminal.grid().display_offset();
         if let Some(ref mut selection) = terminal.selection {
-            let location =
-                Self::selection_point(x, y, &self.size, display_offset);
+            let location = Self::selection_point(x, y, &self.size, display_offset);
             selection.update(location, self.selection_side(x));
         }
     }
@@ -435,10 +422,8 @@ impl Backend {
             self.size.cell_width = size.width as u16;
         }
 
-        let lines = (self.size.layout_height / self.size.cell_height as f32)
-            .floor() as u16;
-        let cols = (self.size.layout_width / self.size.cell_width as f32)
-            .floor() as u16;
+        let lines = (self.size.layout_height / self.size.cell_height as f32).floor() as u16;
+        let cols = (self.size.layout_width / self.size.cell_width as f32).floor() as u16;
         if lines > 0 && cols > 0 {
             self.size.num_lines = lines;
             self.size.num_cols = cols;
@@ -522,8 +507,7 @@ impl Backend {
         point: Point,
         regex: &mut RegexSearch,
     ) -> Option<Match> {
-        let x = visible_regex_match_iter(terminal, regex)
-            .find(|rm| rm.contains(&point));
+        let x = visible_regex_match_iter(terminal, regex).find(|rm| rm.contains(&point));
         x
     }
 }
@@ -536,8 +520,7 @@ fn visible_regex_match_iter<'a>(
 ) -> impl Iterator<Item = Match> + 'a {
     let viewport_start = Line(-(term.grid().display_offset() as i32));
     let viewport_end = viewport_start + term.bottommost_line();
-    let mut start =
-        term.line_search_left(Point::new(viewport_start, Column(0)));
+    let mut start = term.line_search_left(Point::new(viewport_start, Column(0)));
     let mut end = term.line_search_right(Point::new(viewport_end, Column(0)));
     start.line = start.line.max(viewport_start - 100);
     end.line = end.line.min(viewport_end + 100);

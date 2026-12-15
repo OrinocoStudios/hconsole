@@ -1381,6 +1381,7 @@ dependencies = [
  "iced_core",
  "iced_graphics",
  "open",
+ "polling",
  "tokio",
 ]
 

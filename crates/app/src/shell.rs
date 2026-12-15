@@ -1,0 +1,174 @@
+//! Shell hooks for command blocks. A local zsh starts with `ZDOTDIR` set to
+//! a folder of ours. Its startup files run the user's own ones first, then
+//! add hooks that print OSC 133 marks around each command (see
+//! `iced_term::blocks`). At the end of `.zshrc`, `ZDOTDIR` is back to the
+//! user's, so `.zlogin` and child shells are untouched.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::setup::Target;
+
+/// Each file runs the user's file of the same name, with `ZDOTDIR` set to
+/// theirs while it runs.
+const ZSHENV: &str = r#"# orinoco-term: the user's startup files run first; see .zshrc.
+_ot_dir=$ZDOTDIR
+_ot_user=${ORINOCO_USER_ZDOTDIR:-$HOME}
+unset ORINOCO_USER_ZDOTDIR
+ZDOTDIR=$_ot_user
+[[ -r $ZDOTDIR/.zshenv ]] && source $ZDOTDIR/.zshenv
+_ot_user=$ZDOTDIR
+ZDOTDIR=$_ot_dir
+"#;
+
+const ZPROFILE: &str = r#"ZDOTDIR=$_ot_user
+[[ -r $ZDOTDIR/.zprofile ]] && source $ZDOTDIR/.zprofile
+_ot_user=$ZDOTDIR
+ZDOTDIR=$_ot_dir
+"#;
+
+const ZSHRC: &str = r#"ZDOTDIR=$_ot_user
+[[ -r $ZDOTDIR/.zshrc ]] && source $ZDOTDIR/.zshrc
+# Back to the user's ZDOTDIR: zsh reads their .zlogin, children skip ours.
+[[ $ZDOTDIR == $HOME ]] && unset ZDOTDIR
+unset _ot_dir _ot_user
+
+# Command blocks: A before each prompt, C;<command> as it starts, D;<exit>.
+_ot_running=
+_ot_precmd() {
+  local code=$?
+  [[ -n $_ot_running ]] && printf '\e]133;D;%s\a' $code
+  _ot_running=
+  printf '\e]133;A\a'
+}
+_ot_preexec() {
+  _ot_running=1
+  printf '\e]133;C;%s\a' "${1//[[:cntrl:]]/ }"
+}
+precmd_functions=(_ot_precmd $precmd_functions)
+preexec_functions+=(_ot_preexec)
+"#;
+
+/// Writes the startup files under `state` and returns their folder.
+pub fn install(state: &Path) -> io::Result<PathBuf> {
+    let dir = state.join("zsh");
+    std::fs::create_dir_all(&dir)?;
+    for (name, body) in [
+        (".zshenv", ZSHENV),
+        (".zprofile", ZPROFILE),
+        (".zshrc", ZSHRC),
+    ] {
+        std::fs::write(dir.join(name), body)?;
+    }
+    Ok(dir)
+}
+
+/// What a tab's shell needs in its environment to print block marks. Only a
+/// local zsh gets the hooks; `user_zdotdir` is the app's own `ZDOTDIR`.
+pub fn env(
+    target: &Target,
+    shell: &str,
+    hooks: &Path,
+    user_zdotdir: Option<String>,
+) -> HashMap<String, String> {
+    let zsh = Path::new(shell)
+        .file_name()
+        .is_some_and(|name| name == "zsh");
+    if *target != Target::Local || !zsh {
+        return HashMap::new();
+    }
+    let mut env = HashMap::from([("ZDOTDIR".to_owned(), hooks.display().to_string())]);
+    if let Some(user) = user_zdotdir {
+        env.insert("ORINOCO_USER_ZDOTDIR".into(), user);
+    }
+    env
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    fn hooks() -> (tempfile::TempDir, PathBuf) {
+        let state = tempfile::tempdir().unwrap();
+        let dir = install(state.path()).unwrap();
+        (state, dir)
+    }
+
+    #[test]
+    fn install_writes_the_startup_files() {
+        let (_state, dir) = hooks();
+        for name in [".zshenv", ".zprofile", ".zshrc"] {
+            let body = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert!(body.contains(&format!("$ZDOTDIR/{name}")), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_local_zsh_gets_the_hooks() {
+        let dir = Path::new("/state/zsh");
+        let local = env(&Target::Local, "/bin/zsh", dir, None);
+        assert_eq!(
+            local,
+            HashMap::from([("ZDOTDIR".into(), "/state/zsh".into())])
+        );
+        assert!(env(&Target::Local, "/bin/bash", dir, None).is_empty());
+        assert!(env(&Target::Ssh("h".into()), "/bin/zsh", dir, None).is_empty());
+    }
+
+    #[test]
+    fn the_users_own_zdotdir_is_passed_on() {
+        let env = env(&Target::Local, "zsh", Path::new("/s"), Some("/cfg".into()));
+        assert_eq!(env["ORINOCO_USER_ZDOTDIR"], "/cfg");
+    }
+
+    /// Runs an interactive zsh with the hooks, as the app would.
+    fn zsh(home: &Path, dir: &Path, script: &str) -> String {
+        let out = Command::new("zsh")
+            .arg("-il")
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("ZDOTDIR", dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(script.as_bytes())?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_real_zsh_marks_each_command_after_the_users_rc() {
+        let (_state, dir) = hooks();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".zshrc"), "PS1='$ '\necho rc-loaded\n").unwrap();
+        let out = zsh(home.path(), &dir, "echo hola\nfalse\nexit\n");
+        assert!(out.contains("rc-loaded"), "{out:?}");
+        assert!(out.contains("\x1b]133;C;echo hola\x07hola"), "{out:?}");
+        assert!(out.contains("\x1b]133;D;0\x07"), "{out:?}");
+        assert!(
+            out.contains("\x1b]133;C;false\x07\x1b]133;D;1\x07"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn after_startup_zdotdir_is_the_users_again() {
+        let (_state, dir) = hooks();
+        let home = tempfile::tempdir().unwrap();
+        let out = zsh(
+            home.path(),
+            &dir,
+            "echo \"zdotdir=${ZDOTDIR-unset}\"\nexit\n",
+        );
+        assert!(out.contains("zdotdir=unset"), "{out:?}");
+    }
+}

@@ -52,13 +52,14 @@ impl Terminal {
             theme,
             bindings: BindingsLayout::default(),
             cache: Cache::default(),
-            backend: backend::Backend::new(
-                id,
-                backend_event_tx,
-                settings.backend,
-            )?,
+            backend: backend::Backend::new(id, backend_event_tx, settings.backend)?,
             backend_event_rx: Arc::new(Mutex::new(backend_event_rx)),
         })
+    }
+
+    /// Commands the shell finished since the last call (see [`crate::blocks`]).
+    pub fn take_blocks(&self) -> Vec<crate::blocks::Block> {
+        self.backend.take_blocks()
     }
 
     pub fn widget_id(&self) -> &iced::widget::Id {
@@ -80,16 +81,16 @@ impl Terminal {
         match cmd {
             Command::ChangeTheme(color_pallete) => {
                 self.theme = Theme::new(ThemeSettings::new(color_pallete));
-            },
+            }
             Command::ChangeFont(font_settings) => {
                 self.font = TermFont::new(font_settings);
-            },
+            }
             Command::AddBindings(bindings) => {
                 self.bindings.add_bindings(bindings);
-            },
+            }
             Command::ProxyToBackend(cmd) => {
                 action = self.backend.handle(cmd);
-            },
+            }
         };
 
         self.sync_and_redraw();
@@ -125,9 +126,7 @@ impl Hash for TerminalSubscriptionData {
     }
 }
 
-fn terminal_subscription_stream(
-    data: &TerminalSubscriptionData,
-) -> BoxStream<'static, Event> {
+fn terminal_subscription_stream(data: &TerminalSubscriptionData) -> BoxStream<'static, Event> {
     let id = data.id;
     let event_receiver = data.event_receiver.clone();
     iced::stream::channel(1000, async move |mut output| {
@@ -141,17 +140,26 @@ fn terminal_subscription_stream(
                     };
 
                     output
-                        .send(Event::BackendCall(id, backend::Command::ProcessAlacrittyEvent(event)))
+                        .send(Event::BackendCall(
+                            id,
+                            backend::Command::ProcessAlacrittyEvent(event),
+                        ))
                         .await
                         .unwrap_or_else(|_| {
-                            panic!("iced_term stream {}: sending BackendEventReceived event is failed", id)
+                            panic!(
+                                "iced_term stream {}: sending BackendEventReceived event is failed",
+                                id
+                            )
                         });
-                },
+                }
                 None => {
                     if !shutdown {
-                        panic!("iced_term stream {}: terminal event channel closed unexpected", id);
+                        panic!(
+                            "iced_term stream {}: terminal event channel closed unexpected",
+                            id
+                        );
                     }
-                },
+                }
             }
         }
     })

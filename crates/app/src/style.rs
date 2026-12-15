@@ -3,6 +3,7 @@
 
 use iced::widget::{button, container, markdown, text_input};
 use iced::{Background, Border, Color, Font, Theme, color};
+use iced_term::blocks::{Ansi, NamedColor, Rgb};
 
 pub const BG: Color = color!(0x111317);
 pub const SURFACE: Color = color!(0x1a1d22);
@@ -17,6 +18,10 @@ pub const WARN: Color = color!(0xe5b454);
 pub const FAIL: Color = color!(0xec6a6a);
 
 pub const MONO: Font = Font::with_name("Menlo");
+pub const MONO_BOLD: Font = Font {
+    weight: iced::font::Weight::Bold,
+    ..MONO
+};
 pub const RADIUS: f32 = 8.0;
 
 /// Built once: iced asks for the theme after every update.
@@ -39,29 +44,60 @@ fn build_theme() -> Theme {
     )
 }
 
-/// The terminal's ANSI colours: the window's own, plus a few only the
-/// terminal needs.
+/// The 16 ANSI colours: normal then bright, the window's own where it has one.
+pub const ANSI: [Color; 16] = [
+    SURFACE,
+    FAIL,
+    OK,
+    WARN,
+    color!(0x5b9cf0),
+    AGENT,
+    ACCENT,
+    color!(0xc9ccd2),
+    color!(0x5c636e),
+    color!(0xf28b8b),
+    color!(0x6fd6a3),
+    color!(0xf0c974),
+    color!(0x7fb3f5),
+    color!(0xbba6f7),
+    color!(0x55cfc1),
+    color!(0xffffff),
+];
+
+/// The terminal's colours: [`ANSI`] plus the dim ones only it needs.
 pub fn terminal_palette() -> iced_term::ColorPalette {
     let c = |s: &str| s.to_owned();
+    let [black, red, green, yellow, blue, magenta, cyan, white] =
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|i| hex(ANSI[i]));
+    let [
+        b_black,
+        b_red,
+        b_green,
+        b_yellow,
+        b_blue,
+        b_magenta,
+        b_cyan,
+        b_white,
+    ] = [8, 9, 10, 11, 12, 13, 14, 15].map(|i| hex(ANSI[i]));
     iced_term::ColorPalette {
         foreground: hex(TEXT),
         background: hex(BG),
-        black: hex(SURFACE),
-        red: hex(FAIL),
-        green: hex(OK),
-        yellow: hex(WARN),
-        blue: c("#5b9cf0"),
-        magenta: hex(AGENT),
-        cyan: hex(ACCENT),
-        white: c("#c9ccd2"),
-        bright_black: c("#5c636e"),
-        bright_red: c("#f28b8b"),
-        bright_green: c("#6fd6a3"),
-        bright_yellow: c("#f0c974"),
-        bright_blue: c("#7fb3f5"),
-        bright_magenta: c("#bba6f7"),
-        bright_cyan: c("#55cfc1"),
-        bright_white: c("#ffffff"),
+        black,
+        red,
+        green,
+        yellow,
+        blue,
+        magenta,
+        cyan,
+        white,
+        bright_black: b_black,
+        bright_red: b_red,
+        bright_green: b_green,
+        bright_yellow: b_yellow,
+        bright_blue: b_blue,
+        bright_magenta: b_magenta,
+        bright_cyan: b_cyan,
+        bright_white: b_white,
         bright_foreground: None,
         dim_foreground: hex(MUTED),
         dim_black: c("#14161a"),
@@ -72,6 +108,38 @@ pub fn terminal_palette() -> iced_term::ColorPalette {
         dim_magenta: c("#7563ad"),
         dim_cyan: c("#1f8076"),
         dim_white: c("#8f9298"),
+    }
+}
+
+/// The window colour for a colour a command printed.
+pub fn ansi(color: Ansi) -> Color {
+    match color {
+        Ansi::Spec(Rgb { r, g, b }) => Color::from_rgb8(r, g, b),
+        Ansi::Indexed(i) => indexed(i),
+        Ansi::Named(NamedColor::Background) => BG,
+        Ansi::Named(NamedColor::DimForeground) => MUTED,
+        Ansi::Named(named) => match named as usize {
+            normal @ 0..16 => ANSI[normal],
+            // DimBlack..=DimWhite: the normal colour, faded.
+            dim @ 259..=266 => ANSI[dim - 259].scale_alpha(0.7),
+            _ => TEXT,
+        },
+    }
+}
+
+/// xterm's 256 colours: the 16 ANSI ones, a 6x6x6 cube, then 24 greys.
+fn indexed(i: u8) -> Color {
+    let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+    match i {
+        0..16 => ANSI[i as usize],
+        16..232 => {
+            let i = i - 16;
+            Color::from_rgb8(level(i / 36), level(i / 6 % 6), level(i % 6))
+        }
+        _ => {
+            let grey = 8 + (i - 232) * 10;
+            Color::from_rgb8(grey, grey, grey)
+        }
     }
 }
 
@@ -177,4 +245,35 @@ pub fn reply() -> markdown::Settings {
     settings.h4_size = 14.0.into();
     settings.code_size = 13.0.into();
     settings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_and_indexed_colours_share_the_palette() {
+        assert_eq!(ansi(Ansi::Named(NamedColor::Red)), FAIL);
+        assert_eq!(ansi(Ansi::Indexed(1)), FAIL);
+        assert_eq!(ansi(Ansi::Named(NamedColor::Foreground)), TEXT);
+    }
+
+    #[test]
+    fn the_256_colours_follow_xterm() {
+        assert_eq!(ansi(Ansi::Indexed(196)), Color::from_rgb8(255, 0, 0));
+        assert_eq!(ansi(Ansi::Indexed(244)), Color::from_rgb8(128, 128, 128));
+        let rgb = Ansi::Spec(Rgb { r: 1, g: 2, b: 3 });
+        assert_eq!(ansi(rgb), Color::from_rgb8(1, 2, 3));
+    }
+
+    #[test]
+    fn a_dim_colour_is_its_normal_one_faded() {
+        assert_eq!(ansi(Ansi::Named(NamedColor::DimRed)), FAIL.scale_alpha(0.7));
+    }
+
+    #[test]
+    fn the_terminal_palette_uses_the_same_colours() {
+        assert_eq!(terminal_palette().red, hex(FAIL));
+        assert_eq!(terminal_palette().bright_white, "#ffffff");
+    }
 }

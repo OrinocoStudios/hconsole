@@ -8,5 +8,6 @@ pub mod feed;
 pub mod guard;
 pub mod palette;
 pub mod setup;
+pub mod shell;
 pub mod shortcuts;
 pub mod style;

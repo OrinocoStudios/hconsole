@@ -21,25 +21,16 @@ impl TermFont {
             size: settings.size,
             font_type: settings.font_type,
             scale_factor: settings.scale_factor,
-            measure: font_measure(
-                settings.size,
-                settings.scale_factor,
-                settings.font_type,
-            ),
+            measure: font_measure(settings.size, settings.scale_factor, settings.font_type),
         }
     }
 
     pub fn sync(&mut self) {
-        self.measure =
-            font_measure(self.size, self.scale_factor, self.font_type)
+        self.measure = font_measure(self.size, self.scale_factor, self.font_type)
     }
 }
 
-fn font_measure(
-    font_size: f32,
-    scale_factor: f32,
-    font_type: Font,
-) -> Size<f32> {
+fn font_measure(font_size: f32, scale_factor: f32, font_type: Font) -> Size<f32> {
     let paragraph = paragraph::Paragraph::with_text(Text {
         content: "m",
         font: font_type,

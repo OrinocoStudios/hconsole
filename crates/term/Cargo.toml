@@ -15,6 +15,7 @@ iced = { version = "0.14.0", features = ["canvas", "lazy", "advanced"] }
 iced_core = "0.14.0"
 iced_graphics = { version = "0.14.0", default-features = false }
 open = "5.3.3"
+polling = "3.8.0"
 tokio = { version = "1.50.0", features = ["full"] }
 
 [lints.clippy]

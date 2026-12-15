@@ -13,24 +13,34 @@ use app::feed::{Entry, Feed};
 use app::guard::guard;
 use app::palette::{self, Item};
 use app::setup::{Target, host_session_vars, load_config, tab_command};
+use app::shell;
 use app::style;
 use config::Config;
 use harness::launch::{Dirs, Remote, installed_adapters};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use iced::widget::{
-    Id, button, center, column, container, markdown, mouse_area, opaque, operation, row,
-    scrollable, space, stack, text, text_input,
+    Id, button, center, column, container, lazy, markdown, mouse_area, opaque, operation,
+    rich_text, row, scrollable, space, span, stack, text, text_input,
 };
 use iced::{Color, Element, Length, Size, Subscription, Task, window};
+use iced_term::blocks::{Ansi, Block, NamedColor, Run};
 
 const EDITOR: &str = "editor";
 const PALETTE: &str = "palette";
+/// Where the app keeps its own files, under the user's home.
+const STATE: &str = ".local/state/orinoco-term";
+/// The most output lines a block card shows; the rest sits above them.
+const SHOWN_LINES: usize = 200;
+/// The most blocks a tab keeps; older ones are dropped.
+const MAX_BLOCKS: usize = 200;
 
 fn main() -> iced::Result {
     for name in host_session_vars(std::env::vars().map(|(name, _)| name)) {
         // SAFETY: no other thread runs yet.
         unsafe { std::env::remove_var(name) };
     }
+    // Opened from the Finder there is no TERM: less and vim would complain.
+    iced_term::setup_env();
     iced::application(App::new, App::update, App::view)
         .title("orinoco-term")
         .window_size(Size {
@@ -45,11 +55,20 @@ fn main() -> iced::Result {
 struct Tab {
     target: Target,
     term: iced_term::Terminal,
+    /// Commands the shell finished, oldest first.
+    blocks: Vec<Block>,
+    /// Blocks finished so far, dropped ones included: redraws the cards
+    /// only when it changes.
+    finished: u64,
 }
 
 struct App {
     home: PathBuf,
     shell: String,
+    /// The zsh startup files that mark commands, if they could be written.
+    hooks: Option<PathBuf>,
+    /// The app's own ZDOTDIR, for the user's zsh files.
+    user_zdotdir: Option<String>,
     config: Config,
     tabs: Vec<Tab>,
     current: usize,
@@ -92,6 +111,8 @@ struct Session {
 enum Message {
     Terminal(iced_term::Event),
     Prompt(String),
+    /// A click on the block cards: typing goes back to the terminal.
+    FocusTerminal,
     Send,
     Agent(u64, Note),
     Answer(Option<String>),
@@ -111,10 +132,15 @@ impl App {
                 feed.notice(format!("config: {e}"));
                 Config::default()
             });
+        let hooks = shell::install(&home.join(STATE))
+            .map_err(|e| feed.notice(format!("bloques sin marcas de zsh: {e}")))
+            .ok();
         let (notify, notes) = unbounded();
         let show_agent = !feed.entries.is_empty();
         let mut app = Self {
             shell: std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()),
+            hooks,
+            user_zdotdir: std::env::var("ZDOTDIR").ok(),
             home,
             config,
             tabs: Vec::new(),
@@ -141,10 +167,14 @@ impl App {
         let (program, args) = tab_command(&target, &self.shell);
         let settings = iced_term::settings::Settings {
             backend: iced_term::settings::BackendSettings {
+                env: self
+                    .hooks
+                    .as_deref()
+                    .map(|hooks| shell::env(&target, &self.shell, hooks, self.user_zdotdir.clone()))
+                    .unwrap_or_default(),
                 program,
                 args,
                 working_directory: Some(self.home.clone()),
-                ..Default::default()
             },
             font: iced_term::settings::FontSettings {
                 size: 13.0,
@@ -156,7 +186,12 @@ impl App {
         match iced_term::Terminal::new(self.next_id, settings) {
             Ok(term) => {
                 self.next_id += 1;
-                self.tabs.push(Tab { target, term });
+                self.tabs.push(Tab {
+                    target,
+                    term,
+                    blocks: Vec::new(),
+                    finished: 0,
+                });
                 self.select(self.tabs.len() - 1);
             }
             Err(e) => self.notice(format!("terminal: {e}")),
@@ -184,14 +219,23 @@ impl App {
                 if let iced_term::BackendCommand::Resize(Some(size), _) = &cmd {
                     self.term_size = Some(*size);
                 }
-                let action = self.tabs[at]
-                    .term
-                    .handle(iced_term::Command::ProxyToBackend(cmd));
+                let tab = &mut self.tabs[at];
+                let action = tab.term.handle(iced_term::Command::ProxyToBackend(cmd));
+                let new = tab.term.take_blocks();
+                tab.finished += new.len() as u64;
+                tab.blocks.extend(new);
+                let excess = tab.blocks.len().saturating_sub(MAX_BLOCKS);
+                tab.blocks.drain(..excess);
                 if let iced_term::actions::Action::Shutdown = action {
                     return self.close_tab(at);
                 }
             }
             Message::Prompt(prompt) => self.prompt = prompt,
+            Message::FocusTerminal => {
+                if let Some(tab) = self.tabs.get(self.current) {
+                    return operation::focus(tab.term.widget_id().clone());
+                }
+            }
             Message::Send => self.send(),
             Message::Agent(generation, note) => {
                 if generation == self.generation {
@@ -416,13 +460,33 @@ impl App {
             Some(tab) => iced_term::TerminalView::show(&tab.term).map(Message::Terminal),
             None => text("no tabs").into(),
         };
-        let mut body = column![
-            self.tab_bar(),
+        let mut body = column![self.tab_bar()];
+        let tab = self.tabs.get(self.current).filter(|t| !t.blocks.is_empty());
+        if let Some(tab) = tab {
+            // Rebuilt only when a block finishes, not on every terminal tick.
+            let cards = lazy((tab.term.id, tab.finished), |_| {
+                column(tab.blocks.iter().map(block_card))
+                    .spacing(8)
+                    .padding([4, 2])
+            });
+            body = body.push(
+                mouse_area(
+                    container(scrollable(cards).anchor_bottom().height(Length::Fill))
+                        .padding([6, 10])
+                        .height(Length::FillPortion(3)),
+                )
+                .on_press(Message::FocusTerminal)
+                .interaction(iced::mouse::Interaction::Idle),
+            );
+        }
+        // The live terminal: the current prompt, or the command running now.
+        let share = if tab.is_none() { 3 } else { 2 };
+        body = body.push(
             container(term)
                 .padding([6, 10])
                 .width(Length::Fill)
-                .height(Length::FillPortion(3)),
-        ];
+                .height(Length::FillPortion(share)),
+        );
         // A pending permission request shows even if the user hid the cards.
         if self.show_agent || !self.asking.is_empty() {
             body = body.push(self.agent());
@@ -680,6 +744,70 @@ fn card(entry: &Entry) -> Element<'_, Message> {
         }
         Entry::Notice(t) => text(format!("· {t}")).size(12).color(style::MUTED).into(),
     }
+}
+
+/// A finished command: its line, how it ended and what it printed.
+fn block_card(block: &Block) -> Element<'static, Message> {
+    let (status, color) = match block.exit {
+        Some(0) => ("0".to_owned(), style::OK),
+        Some(code) => (code.to_string(), style::FAIL),
+        None => ("·".to_owned(), style::MUTED),
+    };
+    let head = row![
+        text("❯").size(13).color(style::ACCENT),
+        text(block.command.clone())
+            .size(13)
+            .font(style::MONO)
+            .width(Length::Fill),
+        container(text(status).size(11))
+            .padding([1, 6])
+            .style(style::chip(color)),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+    let start = block.lines.len().saturating_sub(SHOWN_LINES);
+    let hidden = block.omitted + start;
+    let mut output = column![];
+    if hidden > 0 {
+        output = output.push(
+            text(format!("… {hidden} líneas antes"))
+                .size(11)
+                .color(style::MUTED),
+        );
+    }
+    for line in &block.lines[start..] {
+        // An empty line still takes a line's height.
+        let blank = [Run {
+            text: " ".into(),
+            fg: Ansi::Named(NamedColor::Foreground),
+            bold: false,
+        }];
+        let runs = if line.is_empty() { &blank[..] } else { line };
+        let spans = runs.iter().map(|run| {
+            span(run.text.clone())
+                .color(style::ansi(run.fg))
+                .font(if run.bold {
+                    style::MONO_BOLD
+                } else {
+                    style::MONO
+                })
+        });
+        output = output.push(
+            rich_text::<(), _, _, _>(spans.collect::<Vec<_>>())
+                .size(12)
+                .font(style::MONO),
+        );
+    }
+    let edge = if color == style::FAIL {
+        style::FAIL.scale_alpha(0.5)
+    } else {
+        style::LINE
+    };
+    container(column![head, output].spacing(6))
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(style::card(edge))
+        .into()
 }
 
 /// A binary built next to this one.

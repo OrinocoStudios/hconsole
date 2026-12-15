@@ -1,22 +1,27 @@
-//! [`Guard`]: a wrapper that keeps the window's shortcuts from the widget
-//! inside it, so ⌘I in the editor switches mode without typing an "i".
+//! [`Guard`]: wraps the whole window and turns ⌘ shortcuts into messages
+//! before any widget sees them. Without it the terminal would type ⌘I as
+//! "i", and so would iced's text input: macOS sends the key with text.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::{Element, Event, Length, Rectangle, Size, Vector};
 
-use crate::shortcuts::is_shortcut;
+use crate::action::Action;
+use crate::shortcuts::from_event;
 
 pub struct Guard<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
+    on_shortcut: fn(Action) -> Message,
 }
 
 pub fn guard<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
+    on_shortcut: fn(Action) -> Message,
 ) -> Guard<'a, Message, Theme, Renderer> {
     Guard {
         content: content.into(),
+        on_shortcut,
     }
 }
 
@@ -71,7 +76,9 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if is_shortcut(event) {
+        if let Some(action) = from_event(event) {
+            shell.publish((self.on_shortcut)(action));
+            shell.capture_event();
             return;
         }
         self.content.as_widget_mut().update(

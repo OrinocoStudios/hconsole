@@ -1,0 +1,19 @@
+//! Everything the window can do. Shortcuts, the palette and the buttons all
+//! produce an [`Action`], and one place in the app runs it.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    NewTab,
+    CloseTab,
+    /// Show tab N, counted from zero.
+    Tab(usize),
+    Ssh(String),
+    /// Move the agent session to this profile.
+    Profile(String),
+    NewSession,
+    /// Show or hide the agent's cards.
+    ToggleAgent,
+    /// The editor goes from terminal to agent and back.
+    ToggleMode,
+    Palette,
+}

@@ -1,16 +1,7 @@
 //! The command palette (⌘P): everything the window can do, found by typing
 //! a few letters of it.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
-    NewTab,
-    Ssh(String),
-    /// Move the agent session to this profile.
-    Profile(String),
-    NewSession,
-    ToggleAgent,
-    ToggleMode,
-}
+pub use crate::action::Action;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -68,7 +59,9 @@ pub fn search(items: &[Item], query: &str) -> Vec<Item> {
         && !host.is_empty()
         && !host.starts_with('-')
         && !host.contains(char::is_whitespace)
-        && !items.iter().any(|i| i.action == Action::Ssh(host.into()))
+        && !items
+            .iter()
+            .any(|i| matches!(&i.action, Action::Ssh(h) if h == host))
     {
         found.insert(0, ssh(host));
     }

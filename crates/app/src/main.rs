@@ -6,24 +6,22 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
+use app::action::Action;
 use app::agent::{self, Ask, Command, Note, Reply, Settings};
 use app::editor::{self, Mode, Submit};
 use app::feed::{Entry, Feed};
 use app::guard::guard;
-use app::palette::{self, Action, Item};
+use app::palette::{self, Item};
 use app::setup::{Target, host_session_vars, load_config, tab_command};
-use app::shortcuts::{MASKED, Shortcut, shortcut};
 use app::style;
 use config::Config;
 use harness::launch::{Dirs, Remote, installed_adapters};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
-use iced::keyboard::Modifiers;
 use iced::widget::{
     Id, button, center, column, container, markdown, mouse_area, opaque, operation, row,
     scrollable, space, stack, text, text_input,
 };
 use iced::{Color, Element, Length, Size, Subscription, Task, window};
-use iced_term::bindings::{Binding, BindingAction, InputKind};
 
 const EDITOR: &str = "editor";
 const PALETTE: &str = "palette";
@@ -71,7 +69,6 @@ struct App {
     mode: Mode,
     /// Whether the agent's cards are shown under the terminal.
     show_agent: bool,
-    markdown: markdown::Settings,
     palette: Option<Palette>,
 }
 
@@ -79,6 +76,8 @@ struct App {
 struct Palette {
     query: String,
     items: Vec<Item>,
+    /// What `query` matches, searched when it changes rather than per frame.
+    found: Vec<Item>,
 }
 
 /// A running agent session and what it is pinned to.
@@ -92,15 +91,10 @@ struct Session {
 #[derive(Debug, Clone)]
 enum Message {
     Terminal(iced_term::Event),
-    Select(usize),
-    NewLocal,
     Prompt(String),
     Send,
-    NewSession,
     Agent(u64, Note),
     Answer(Option<String>),
-    Shortcut(Shortcut),
-    ToggleMode,
     Link(markdown::Uri),
     Query(String),
     Run(Action),
@@ -136,7 +130,6 @@ impl App {
             busy: false,
             mode: Mode::default(),
             show_agent,
-            markdown: style::reply(),
             palette: None,
         };
         app.open(Target::Local);
@@ -161,21 +154,7 @@ impl App {
             theme: iced_term::settings::ThemeSettings::new(Box::new(style::terminal_palette())),
         };
         match iced_term::Terminal::new(self.next_id, settings) {
-            Ok(mut term) => {
-                // The window's shortcuts must not also be typed into the shell.
-                let swallow = MASKED
-                    .iter()
-                    .map(|key| {
-                        let binding = Binding {
-                            target: InputKind::Char((*key).into()),
-                            modifiers: Modifiers::COMMAND,
-                            terminal_mode_include: iced_term::TermMode::empty(),
-                            terminal_mode_exclude: iced_term::TermMode::empty(),
-                        };
-                        (binding, BindingAction::Esc(String::new()))
-                    })
-                    .collect();
-                term.handle(iced_term::Command::AddBindings(swallow));
+            Ok(term) => {
                 self.next_id += 1;
                 self.tabs.push(Tab { target, term });
                 self.select(self.tabs.len() - 1);
@@ -209,18 +188,11 @@ impl App {
                     .term
                     .handle(iced_term::Command::ProxyToBackend(cmd));
                 if let iced_term::actions::Action::Shutdown = action {
-                    self.tabs.remove(at);
-                    if self.tabs.is_empty() {
-                        return window::latest().and_then(window::close);
-                    }
-                    self.select(self.current.min(self.tabs.len() - 1));
+                    return self.close_tab(at);
                 }
             }
-            Message::Select(at) => self.select(at),
-            Message::NewLocal => self.open(Target::Local),
             Message::Prompt(prompt) => self.prompt = prompt,
             Message::Send => self.send(),
-            Message::NewSession => self.new_session(),
             Message::Agent(generation, note) => {
                 if generation == self.generation {
                     self.on_note(note);
@@ -231,24 +203,20 @@ impl App {
                     reply.send(choice);
                 }
             }
-            Message::ToggleMode => return self.toggle_mode(),
             Message::Link(uri) => {
                 // Only web links: a reply must not open local files or apps.
                 if uri.starts_with("https://") || uri.starts_with("http://") {
-                    let _ = std::process::Command::new("open").arg(uri).spawn();
+                    let _ = open::that_detached(uri);
                 }
             }
-            Message::Shortcut(key) => return self.on_shortcut(key),
             Message::Query(query) => {
                 if let Some(palette) = &mut self.palette {
+                    palette.found = palette::search(&palette.items, &query);
                     palette.query = query;
                 }
             }
             Message::RunFirst => {
-                let first = self
-                    .palette
-                    .as_ref()
-                    .and_then(|p| palette::search(&p.items, &p.query).into_iter().next());
+                let first = self.palette.as_mut().and_then(|p| p.found.drain(..).next());
                 if let Some(item) = first {
                     return self.run(item.action);
                 }
@@ -276,9 +244,11 @@ impl App {
             .into_iter()
             .map(|p| p.name)
             .collect();
+        let items = palette::items(&hosts, &profiles);
         self.palette = Some(Palette {
             query: String::new(),
-            items: palette::items(&hosts, &profiles),
+            found: items.clone(),
+            items,
         });
         operation::focus(Id::new(PALETTE))
     }
@@ -288,29 +258,37 @@ impl App {
         operation::focus(Id::new(EDITOR))
     }
 
+    /// Runs what a shortcut, the palette or a button asked for.
     fn run(&mut self, action: Action) -> Task<Message> {
-        let focus = self.close_palette();
+        if action == Action::Palette && self.palette.is_none() {
+            return self.open_palette();
+        }
+        // Anything else, the palette's toggle included, closes it.
+        self.palette = None;
         match action {
             Action::NewTab => self.open(Target::Local),
+            Action::CloseTab => return self.close_tab(self.current),
+            Action::Tab(at) if at < self.tabs.len() => self.select(at),
             Action::Ssh(host) => self.open(Target::Ssh(host)),
-            Action::Profile(profile) => {
-                if self.busy {
-                    self.notice("el agente está ocupado: cambia cuando termine");
-                } else {
-                    self.feed.user(&format!("/cambiar {profile}"));
-                    self.ask(Command::Switch(profile));
-                }
-            }
+            Action::Profile(profile) => self.switch(profile),
             Action::NewSession => self.new_session(),
             Action::ToggleAgent => self.show_agent = !self.show_agent,
-            Action::ToggleMode => return self.toggle_mode(),
+            Action::ToggleMode => self.mode = self.mode.toggled(),
+            Action::Tab(_) | Action::Palette => {}
         }
-        focus
+        operation::focus(Id::new(EDITOR))
     }
 
-    fn toggle_mode(&mut self) -> Task<Message> {
-        self.mode = self.mode.toggled();
-        self.close_palette()
+    /// Closes tab `at`, and the window with the last one.
+    fn close_tab(&mut self, at: usize) -> Task<Message> {
+        if at < self.tabs.len() {
+            self.tabs.remove(at);
+        }
+        if self.tabs.is_empty() {
+            return window::latest().and_then(window::close);
+        }
+        self.select(self.current.min(self.tabs.len() - 1));
+        Task::none()
     }
 
     /// A notice the user must see, so the agent area opens to show it.
@@ -319,31 +297,22 @@ impl App {
         self.show_agent = true;
     }
 
-    fn on_shortcut(&mut self, key: Shortcut) -> Task<Message> {
-        match key {
-            Shortcut::ToggleMode => return self.toggle_mode(),
-            Shortcut::NewTab => self.open(Target::Local),
-            Shortcut::CloseTab => {
-                if !self.tabs.is_empty() {
-                    self.tabs.remove(self.current);
-                }
-                if self.tabs.is_empty() {
-                    return window::latest().and_then(window::close);
-                }
-                self.select(self.current.min(self.tabs.len() - 1));
-            }
-            Shortcut::ToggleAgent => self.show_agent = !self.show_agent,
-            Shortcut::Tab(at) if at < self.tabs.len() => self.select(at),
-            Shortcut::Palette if self.palette.is_some() => return self.close_palette(),
-            Shortcut::Palette => return self.open_palette(),
-            Shortcut::Escape if self.palette.is_some() => return self.close_palette(),
-            Shortcut::Tab(_) | Shortcut::Escape => {}
+    /// Whether the agent is busy, so the editor's agent mode waits.
+    fn locked(&self) -> bool {
+        self.mode == Mode::Agent && self.busy
+    }
+
+    fn switch(&mut self, profile: String) {
+        if self.busy {
+            self.notice("el agente está ocupado: cambia cuando termine");
+            return;
         }
-        Task::none()
+        self.feed.user(&format!("/cambiar {profile}"));
+        self.ask(Command::Switch(profile));
     }
 
     fn send(&mut self) {
-        if self.mode == Mode::Agent && self.busy {
+        if self.locked() {
             return;
         }
         let line = std::mem::take(&mut self.prompt);
@@ -361,10 +330,7 @@ impl App {
                 self.feed.user(&text);
                 Command::Prompt(text)
             }
-            Submit::Switch(profile) => {
-                self.feed.user(&format!("/cambiar {profile}"));
-                Command::Switch(profile)
-            }
+            Submit::Switch(profile) => return self.switch(profile),
         };
         self.ask(command);
     }
@@ -425,10 +391,7 @@ impl App {
                 }
                 self.feed.apply(&event);
             }
-            Note::Permission(ask, reply) => {
-                self.asking.push_back((ask, reply));
-                self.show_agent = true;
-            }
+            Note::Permission(ask, reply) => self.asking.push_back((ask, reply)),
             Note::Done(outcome) => {
                 self.busy = false;
                 if let Err(e) = outcome {
@@ -460,7 +423,8 @@ impl App {
                 .width(Length::Fill)
                 .height(Length::FillPortion(3)),
         ];
-        if self.show_agent {
+        // A pending permission request shows even if the user hid the cards.
+        if self.show_agent || !self.asking.is_empty() {
             body = body.push(self.agent());
         }
         // Always a stack, so opening the palette keeps the body's widget state.
@@ -468,7 +432,7 @@ impl App {
         if let Some(palette) = &self.palette {
             layers = layers.push(self.palette_view(palette));
         }
-        layers.into()
+        guard(layers, Message::Run).into()
     }
 
     fn palette_view<'a>(&'a self, palette: &'a Palette) -> Element<'a, Message> {
@@ -479,20 +443,19 @@ impl App {
             .size(15)
             .padding([8, 4])
             .style(style::bare_input);
-        let found = palette::search(&palette.items, &palette.query);
-        let rows = column(found.into_iter().take(8).enumerate().map(|(at, item)| {
+        let rows = column(palette.found.iter().take(8).enumerate().map(|(at, item)| {
             let color = if at == 0 { style::TEXT } else { style::MUTED };
-            button(text(item.label).size(13).color(color))
+            button(text(&item.label).size(13).color(color))
                 .width(Length::Fill)
                 .padding([6, 10])
                 .style(style::ghost(color))
-                .on_press(Message::Run(item.action))
+                .on_press(Message::Run(item.action.clone()))
                 .into()
         }))
         .spacing(2);
         let card = container(
             column![
-                guard(input),
+                input,
                 rows,
                 text("↩ ejecuta la primera   esc cierra")
                     .size(11)
@@ -507,16 +470,7 @@ impl App {
             center(opaque(card))
                 .padding(iced::Padding::default().top(90))
                 .align_y(iced::Alignment::Start)
-                .style(|_| container::Style {
-                    background: Some(
-                        Color {
-                            a: 0.45,
-                            ..Color::BLACK
-                        }
-                        .into(),
-                    ),
-                    ..container::Style::default()
-                }),
+                .style(|_| container::background(Color::BLACK.scale_alpha(0.45))),
         )
         .on_press(Message::ClosePalette);
         opaque(backdrop)
@@ -538,7 +492,7 @@ impl App {
                 button(label)
                     .padding([5, 12])
                     .style(style::tab(at == self.current))
-                    .on_press(Message::Select(at)),
+                    .on_press(Message::Run(Action::Tab(at))),
             );
         }
         bar = bar
@@ -546,7 +500,7 @@ impl App {
                 button(text("+").size(15))
                     .padding([2, 10])
                     .style(style::ghost(style::MUTED))
-                    .on_press(Message::NewLocal),
+                    .on_press(Message::Run(Action::NewTab)),
             )
             .push(space::horizontal())
             .push(text("⌘P acciones · ssh").size(11).color(style::MUTED));
@@ -578,14 +532,14 @@ impl App {
             space::horizontal(),
             button(text("nueva sesión").size(12))
                 .style(style::ghost(style::MUTED))
-                .on_press(Message::NewSession),
+                .on_press(Message::Run(Action::NewSession)),
             button(text("ocultar ⌘J").size(12))
                 .style(style::ghost(style::MUTED))
-                .on_press(Message::Shortcut(Shortcut::ToggleAgent)),
+                .on_press(Message::Run(Action::ToggleAgent)),
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center);
-        let cards = column(self.feed.entries.iter().map(|e| card(e, self.markdown)))
+        let cards = column(self.feed.entries.iter().map(card))
             .spacing(8)
             .padding([4, 2]);
         let mut area = column![
@@ -632,7 +586,7 @@ impl App {
         let chip = button(text(label).size(12).color(color))
             .padding([3, 10])
             .style(style::ghost(color))
-            .on_press(Message::ToggleMode);
+            .on_press(Message::Run(Action::ToggleMode));
         let mut input = text_input(hint, &self.prompt)
             .id(Id::new(EDITOR))
             .on_input(Message::Prompt)
@@ -642,7 +596,7 @@ impl App {
         if self.mode == Mode::Shell {
             input = input.font(style::MONO);
         }
-        if !(self.mode == Mode::Agent && self.busy) {
+        if !self.locked() {
             input = input.on_submit(Message::Send);
         }
         let place = self
@@ -650,7 +604,7 @@ impl App {
             .get(self.current)
             .map_or(String::new(), |t| t.target.to_string());
         let status = text(place).size(12).color(style::MUTED);
-        let line = row![chip, guard(input), status]
+        let line = row![chip, input, status]
             .spacing(8)
             .align_y(iced::Alignment::Center);
         let keys = text(
@@ -662,7 +616,7 @@ impl App {
             container(line)
                 .padding([4, 8])
                 .width(Length::Fill)
-                .style(style::card(Color { a: 0.6, ..color })),
+                .style(style::card(color.scale_alpha(0.6))),
             keys,
         ]
         .spacing(4)
@@ -675,27 +629,33 @@ impl App {
             .tabs
             .iter()
             .map(|t| t.term.subscription().map(Message::Terminal));
-        let keys = iced::event::listen_with(|event, _, _| match event {
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                shortcut(&key, modifiers).map(Message::Shortcut)
-            }
-            _ => None,
+        // Escape only matters while the palette is open.
+        let escape = self.palette.as_ref().map(|_| {
+            iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::ClosePalette),
+                _ => None,
+            })
         });
-        Subscription::batch(terms.chain([keys]))
+        Subscription::batch(terms.chain(escape))
     }
 }
 
-fn card(entry: &Entry, md: markdown::Settings) -> Element<'_, Message> {
+fn card(entry: &Entry) -> Element<'_, Message> {
     match entry {
         Entry::User(t) => container(text(t).size(14))
             .padding([8, 12])
             .width(Length::Fill)
             .style(style::card(style::LINE))
             .into(),
-        Entry::Agent(reply) => container(markdown::view(reply.items(), md).map(Message::Link))
-            .padding([4, 12])
-            .width(Length::Fill)
-            .into(),
+        Entry::Agent(reply) => {
+            container(markdown::view(reply.items(), style::reply()).map(Message::Link))
+                .padding([4, 12])
+                .width(Length::Fill)
+                .into()
+        }
         Entry::Tool { title, status, .. } => {
             let color = match status.as_str() {
                 "completed" => style::OK,

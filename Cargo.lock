@@ -139,6 +139,7 @@ dependencies = [
  "harness",
  "iced",
  "iced_term",
+ "open",
  "serde_json",
  "tempfile",
 ]

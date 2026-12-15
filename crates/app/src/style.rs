@@ -19,7 +19,13 @@ pub const FAIL: Color = color!(0xec6a6a);
 pub const MONO: Font = Font::with_name("Menlo");
 pub const RADIUS: f32 = 8.0;
 
+/// Built once: iced asks for the theme after every update.
 pub fn theme() -> Theme {
+    static THEME: std::sync::LazyLock<Theme> = std::sync::LazyLock::new(build_theme);
+    THEME.clone()
+}
+
+fn build_theme() -> Theme {
     Theme::custom(
         "orinoco",
         iced::theme::Palette {
@@ -33,19 +39,20 @@ pub fn theme() -> Theme {
     )
 }
 
-/// The terminal's ANSI colours, in the same family as the window.
+/// The terminal's ANSI colours: the window's own, plus a few only the
+/// terminal needs.
 pub fn terminal_palette() -> iced_term::ColorPalette {
     let c = |s: &str| s.to_owned();
     iced_term::ColorPalette {
-        foreground: c("#e4e6ea"),
-        background: c("#111317"),
-        black: c("#1a1d22"),
-        red: c("#ec6a6a"),
-        green: c("#4cc38a"),
-        yellow: c("#e5b454"),
+        foreground: hex(TEXT),
+        background: hex(BG),
+        black: hex(SURFACE),
+        red: hex(FAIL),
+        green: hex(OK),
+        yellow: hex(WARN),
         blue: c("#5b9cf0"),
-        magenta: c("#a48bf4"),
-        cyan: c("#2bb5a6"),
+        magenta: hex(AGENT),
+        cyan: hex(ACCENT),
         white: c("#c9ccd2"),
         bright_black: c("#5c636e"),
         bright_red: c("#f28b8b"),
@@ -56,7 +63,7 @@ pub fn terminal_palette() -> iced_term::ColorPalette {
         bright_cyan: c("#55cfc1"),
         bright_white: c("#ffffff"),
         bright_foreground: None,
-        dim_foreground: c("#8a919c"),
+        dim_foreground: hex(MUTED),
         dim_black: c("#14161a"),
         dim_red: c("#a84c4c"),
         dim_green: c("#368a62"),
@@ -66,6 +73,11 @@ pub fn terminal_palette() -> iced_term::ColorPalette {
         dim_cyan: c("#1f8076"),
         dim_white: c("#8f9298"),
     }
+}
+
+fn hex(color: Color) -> String {
+    let [r, g, b, _] = color.into_rgba8();
+    format!("#{r:02x}{g:02x}{b:02x}")
 }
 
 fn border(color: Color, radius: f32) -> Border {
@@ -78,15 +90,7 @@ fn border(color: Color, radius: f32) -> Border {
 
 /// A strip such as the tab bar.
 pub fn bar(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(SURFACE)),
-        border: Border {
-            color: LINE,
-            width: 0.0,
-            radius: 0.0.into(),
-        },
-        ..container::Style::default()
-    }
+    container::background(SURFACE)
 }
 
 /// A rounded box: agent cards, the editor, the palette.
@@ -102,8 +106,8 @@ pub fn card(accent: Color) -> impl Fn(&Theme) -> container::Style {
 /// A small coloured label, such as the editor's mode or a tool's status.
 pub fn chip(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(Color { a: 0.15, ..color })),
-        border: border(Color { a: 0.5, ..color }, 6.0),
+        background: Some(Background::Color(color.scale_alpha(0.15))),
+        border: border(color.scale_alpha(0.5), 6.0),
         text_color: Some(color),
         ..container::Style::default()
     }
@@ -145,7 +149,7 @@ pub fn bare_input(_: &Theme, _: text_input::Status) -> text_input::Style {
         icon: MUTED,
         placeholder: MUTED,
         value: TEXT,
-        selection: Color { a: 0.35, ..ACCENT },
+        selection: ACCENT.scale_alpha(0.35),
     }
 }
 

@@ -1,179 +1,116 @@
-//! Window-wide shortcuts. They work even while the terminal has focus, so
-//! the terminal must not also type them: see [`MASKED`].
+//! Window-wide ⌘ shortcuts. [`crate::guard`] catches them before any widget,
+//! so neither the terminal nor a text field types them.
 
-use iced::keyboard::key::Named;
+use iced::keyboard::key::Physical;
 use iced::keyboard::{Key, Modifiers};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Shortcut {
-    /// ⌘I: the editor goes from terminal to agent and back.
-    ToggleMode,
-    /// ⌘T
-    NewTab,
-    /// ⌘W
-    CloseTab,
-    /// ⌘P
-    Palette,
-    /// ⌘J: show or hide the agent's cards.
-    ToggleAgent,
-    /// ⌘1 … ⌘9
-    Tab(usize),
-    Escape,
-}
+use crate::action::Action;
 
-/// The ⌘ letters the terminal must swallow instead of typing.
-pub const MASKED: [&str; 14] = [
-    "i", "t", "w", "p", "j", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-];
-
-pub fn shortcut(key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
-    match key {
-        Key::Named(Named::Escape) if modifiers.is_empty() => Some(Shortcut::Escape),
-        Key::Character(c)
-            if modifiers.command()
-                && !modifiers.control()
-                && !modifiers.alt()
-                && !modifiers.shift() =>
-        {
-            match c.to_ascii_lowercase().as_str() {
-                "i" => Some(Shortcut::ToggleMode),
-                "t" => Some(Shortcut::NewTab),
-                "w" => Some(Shortcut::CloseTab),
-                "p" => Some(Shortcut::Palette),
-                "j" => Some(Shortcut::ToggleAgent),
-                digit => match digit.parse::<usize>() {
-                    Ok(n @ 1..=9) => Some(Shortcut::Tab(n - 1)),
-                    _ => None,
-                },
-            }
-        }
+/// The action for ⌘`key`, if any. The key is read by its Latin letter, so
+/// shortcuts also work on other keyboard layouts; ⌘C and ⌘V stay with the
+/// widgets.
+pub fn shortcut(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<Action> {
+    if modifiers != Modifiers::COMMAND {
+        return None;
+    }
+    match key.to_latin(physical)?.to_ascii_lowercase() {
+        'i' => Some(Action::ToggleMode),
+        't' => Some(Action::NewTab),
+        'w' => Some(Action::CloseTab),
+        'p' => Some(Action::Palette),
+        'j' => Some(Action::ToggleAgent),
+        digit @ '1'..='9' => Some(Action::Tab(digit as usize - '1' as usize)),
         _ => None,
     }
 }
 
-/// Whether `event` is one of the window's shortcuts, which a text field
-/// must not see: macOS sends ⌘I with the text "i", and iced's text input
-/// would type it.
-pub fn is_shortcut(event: &iced::Event) -> bool {
+/// The action a key press event stands for.
+pub fn from_event(event: &iced::Event) -> Option<Action> {
     match event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-            !matches!(shortcut(key, *modifiers), None | Some(Shortcut::Escape))
-        }
-        _ => false,
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key,
+            physical_key,
+            modifiers,
+            ..
+        }) => shortcut(key, *physical_key, *modifiers),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use iced::keyboard::{Location, key::NativeCode, key::Physical};
+    use iced::keyboard::Location;
+    use iced::keyboard::key::NativeCode;
 
     use super::*;
-
-    fn press(key: Key, modifiers: Modifiers) -> iced::Event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-            text: match &key {
-                Key::Character(c) => Some(c.clone()),
-                _ => None,
-            },
-            modified_key: key.clone(),
-            key,
-            physical_key: Physical::Unidentified(NativeCode::Unidentified),
-            location: Location::Standard,
-            modifiers,
-            repeat: false,
-        })
-    }
-
-    #[test]
-    fn a_shortcut_press_is_kept_from_text_fields() {
-        assert!(is_shortcut(&press(char("i"), Modifiers::COMMAND)));
-    }
-
-    #[test]
-    fn typing_and_copy_paste_reach_text_fields() {
-        assert!(!is_shortcut(&press(char("i"), Modifiers::empty())));
-        assert!(!is_shortcut(&press(char("v"), Modifiers::COMMAND)));
-    }
-
-    #[test]
-    fn escape_still_reaches_text_fields() {
-        // It closes the palette, and a text field may use it too.
-        assert!(!is_shortcut(&press(
-            Key::Named(Named::Escape),
-            Modifiers::empty()
-        )));
-    }
 
     fn char(c: &str) -> Key {
         Key::Character(c.into())
     }
 
-    #[test]
-    fn command_letters_map_to_shortcuts() {
-        let cmd = Modifiers::COMMAND;
-        assert_eq!(shortcut(&char("i"), cmd), Some(Shortcut::ToggleMode));
-        assert_eq!(shortcut(&char("t"), cmd), Some(Shortcut::NewTab));
-        assert_eq!(shortcut(&char("w"), cmd), Some(Shortcut::CloseTab));
-        assert_eq!(shortcut(&char("p"), cmd), Some(Shortcut::Palette));
-        assert_eq!(shortcut(&char("j"), cmd), Some(Shortcut::ToggleAgent));
+    fn cmd(c: &str) -> Option<Action> {
+        shortcut(
+            &char(c),
+            Physical::Unidentified(NativeCode::Unidentified),
+            Modifiers::COMMAND,
+        )
     }
 
     #[test]
-    fn caps_lock_or_shift_do_not_change_the_letter() {
-        assert_eq!(
-            shortcut(&char("I"), Modifiers::COMMAND),
-            Some(Shortcut::ToggleMode)
-        );
+    fn command_letters_map_to_actions() {
+        assert_eq!(cmd("i"), Some(Action::ToggleMode));
+        assert_eq!(cmd("t"), Some(Action::NewTab));
+        assert_eq!(cmd("w"), Some(Action::CloseTab));
+        assert_eq!(cmd("p"), Some(Action::Palette));
+        assert_eq!(cmd("j"), Some(Action::ToggleAgent));
     }
 
     #[test]
-    fn shift_command_is_not_a_shortcut() {
-        // The terminal masks only plain ⌘ letters: with Shift it would type "I".
-        assert_eq!(
-            shortcut(&char("I"), Modifiers::COMMAND | Modifiers::SHIFT),
-            None
-        );
+    fn caps_lock_does_not_change_the_letter() {
+        assert_eq!(cmd("I"), Some(Action::ToggleMode));
     }
 
     #[test]
     fn command_digits_pick_a_tab_from_zero() {
-        assert_eq!(
-            shortcut(&char("1"), Modifiers::COMMAND),
-            Some(Shortcut::Tab(0))
-        );
-        assert_eq!(
-            shortcut(&char("9"), Modifiers::COMMAND),
-            Some(Shortcut::Tab(8))
-        );
-        assert_eq!(shortcut(&char("0"), Modifiers::COMMAND), None);
+        assert_eq!(cmd("1"), Some(Action::Tab(0)));
+        assert_eq!(cmd("9"), Some(Action::Tab(8)));
+        assert_eq!(cmd("0"), None);
     }
 
     #[test]
-    fn without_command_letters_belong_to_the_terminal() {
-        // Ctrl+I is Tab in a terminal; a bare i is typing.
-        assert_eq!(shortcut(&char("i"), Modifiers::CTRL), None);
-        assert_eq!(shortcut(&char("i"), Modifiers::empty()), None);
-    }
-
-    #[test]
-    fn other_command_keys_are_left_alone() {
-        // ⌘C and ⌘V stay the terminal's copy and paste.
-        assert_eq!(shortcut(&char("c"), Modifiers::COMMAND), None);
-        assert_eq!(shortcut(&char("v"), Modifiers::COMMAND), None);
-    }
-
-    #[test]
-    fn escape_is_reported_without_modifiers() {
-        assert_eq!(
-            shortcut(&Key::Named(Named::Escape), Modifiers::empty()),
-            Some(Shortcut::Escape)
-        );
-    }
-
-    #[test]
-    fn every_masked_key_is_a_shortcut() {
-        for key in MASKED {
-            assert!(shortcut(&char(key), Modifiers::COMMAND).is_some(), "{key}");
+    fn other_modifiers_belong_to_the_widgets() {
+        let unknown = Physical::Unidentified(NativeCode::Unidentified);
+        // Ctrl+I is Tab in a terminal, a bare i is typing, ⇧⌘I is not ours.
+        for modifiers in [
+            Modifiers::CTRL,
+            Modifiers::empty(),
+            Modifiers::COMMAND | Modifiers::SHIFT,
+        ] {
+            assert_eq!(
+                shortcut(&char("i"), unknown, modifiers),
+                None,
+                "{modifiers:?}"
+            );
         }
+    }
+
+    #[test]
+    fn copy_and_paste_are_left_alone() {
+        assert_eq!(cmd("c"), None);
+        assert_eq!(cmd("v"), None);
+    }
+
+    #[test]
+    fn a_key_press_event_carries_its_action() {
+        let event = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: char("t"),
+            modified_key: char("t"),
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers: Modifiers::COMMAND,
+            text: Some("t".into()),
+            repeat: false,
+        });
+        assert_eq!(from_event(&event), Some(Action::NewTab));
     }
 }

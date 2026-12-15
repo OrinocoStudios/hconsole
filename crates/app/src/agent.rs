@@ -1,0 +1,187 @@
+//! The agent session on its own thread: the GUI sends [`Command`]s and gets
+//! [`Note`]s back. Permission requests wait for the user's answer.
+
+use std::path::PathBuf;
+use std::process::{Command as Process, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+
+use acp::driver::{Driver, Event, Launched, PERMISSION_METHOD, Requests, permission_reply};
+use acp::rpc::{Connection, Handler, RpcError};
+use config::{Agent, Config, Profile};
+use harness::launch::{Dirs, Remote, Request, prepare};
+use harness::{home, skills};
+use serde_json::Value;
+
+pub enum Command {
+    Prompt(String),
+    /// Moves the session to the named profile: the user's `/cambiar`.
+    Switch(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Note {
+    /// The session is up, on this profile.
+    Started(String),
+    Event(Event),
+    Permission(Ask, Reply),
+    /// The last command finished.
+    Done(Result<(), String>),
+}
+
+/// Where the user's answer to a permission request goes.
+#[derive(Debug, Clone)]
+pub struct Reply(Sender<Option<String>>);
+
+impl Reply {
+    pub fn send(&self, choice: Option<String>) {
+        let _ = self.0.send(choice);
+    }
+}
+
+/// What a session needs to start.
+pub struct Settings {
+    pub config: Config,
+    pub dirs: Dirs,
+    /// Dir the agent works in on this machine.
+    pub cwd: PathBuf,
+    /// The SSH host the session works on, if any.
+    pub remote: Option<Remote>,
+}
+
+/// Starts the session on its own thread. Dropping the returned sender ends
+/// it, and the agents with it.
+pub fn spawn(settings: Settings, notify: impl Fn(Note) + Send + Sync + 'static) -> Sender<Command> {
+    let (commands, inbox) = mpsc::channel();
+    thread::spawn(move || run(settings, Arc::new(notify), inbox));
+    commands
+}
+
+fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Receiver<Command>) {
+    let Settings {
+        config,
+        dirs,
+        cwd,
+        remote,
+    } = settings;
+    let profiles = config.ordered_profiles();
+    let skills = skills::discover(&skills::user_roots(&dirs.user_home));
+    let preamble = config
+        .harness
+        .preamble
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(home::expand(path, &dirs.user_home)).ok())
+        .unwrap_or_default();
+    let Config {
+        skills: skills_config,
+        mcps,
+        ..
+    } = config;
+    // `grok inspect` costs a process start: only pay it once Grok launches.
+    let grok_plugins = OnceLock::new();
+    let launch_dir = cwd.clone();
+    let launcher = move |profile: &Profile, handler: Arc<dyn Handler>| {
+        let grok_plugins: &[String] = match profile.agent {
+            Agent::Grok => grok_plugins.get_or_init(grok_process_plugins),
+            _ => &[],
+        };
+        let request = Request {
+            base_preamble: &preamble,
+            skills: &skills,
+            disabled_skills: &skills_config.disabled,
+            enabled_mcps: &mcps.enabled,
+            grok_process_plugins: grok_plugins,
+            remote: remote.clone(),
+        };
+        let spec = prepare(profile, &dirs, &request)?;
+        let connection = Connection::spawn(&spec, &launch_dir, handler)?;
+        Ok(Launched { connection, spec })
+    };
+
+    let (events, received) = mpsc::channel();
+    let forward = notify.clone();
+    thread::spawn(move || received.into_iter().for_each(|e| forward(Note::Event(e))));
+    let asker = notify.clone();
+    let requests: Requests = Arc::new(move |method: &str, params: &Value| {
+        if method != PERMISSION_METHOD {
+            return Err(RpcError::method_not_found(method));
+        }
+        let (reply, choice) = mpsc::channel();
+        asker(Note::Permission(ask(params), Reply(reply)));
+        Ok(permission_reply(choice.recv().ok().flatten().as_deref()))
+    });
+
+    let mut driver = match Driver::start(launcher, profiles, cwd, events, requests) {
+        Ok(driver) => driver,
+        Err(e) => return notify(Note::Done(Err(e.to_string()))),
+    };
+    notify(Note::Started(driver.active().into()));
+    for command in inbox {
+        let outcome = match command {
+            Command::Prompt(text) => driver.prompt(&text).map(drop),
+            Command::Switch(to) => driver.switch(&to),
+        };
+        notify(Note::Done(outcome.map_err(|e| e.to_string())));
+    }
+}
+
+/// Grok plugins that start processes, from `grok inspect --json`.
+fn grok_process_plugins() -> Vec<String> {
+    Process::new("grok")
+        .args(["inspect", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| harness::grok_home::process_plugins(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default()
+}
+
+/// A permission the agent asks for: what for, and the options' ids and labels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ask {
+    pub title: String,
+    pub options: Vec<(String, String)>,
+}
+
+pub fn ask(params: &Value) -> Ask {
+    let label = |key: &str, o: &Value| o[key].as_str().unwrap_or_default().to_owned();
+    Ask {
+        title: label("title", &params["toolCall"]),
+        options: params["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|o| (label("optionId", o), label("name", o)))
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn reads_what_a_permission_request_asks() {
+        let params = json!({
+            "sessionId": "s",
+            "toolCall": {"toolCallId": "t1", "title": "remote: run_command"},
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+            ],
+        });
+        assert_eq!(
+            ask(&params),
+            Ask {
+                title: "remote: run_command".into(),
+                options: vec![
+                    ("allow".into(), "Allow".into()),
+                    ("no".into(), "Reject".into())
+                ],
+            }
+        );
+    }
+}

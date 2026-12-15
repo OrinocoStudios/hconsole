@@ -41,6 +41,17 @@ pub enum DriveError {
 /// How agent requests (permissions, files, terminals) are answered.
 pub type Requests = Arc<dyn Fn(&str, &Value) -> Result<Value, RpcError> + Send + Sync>;
 
+/// The method an agent asks the user's permission with.
+pub const PERMISSION_METHOD: &str = "session/request_permission";
+
+/// The reply to a permission request: the chosen option, or cancelled.
+pub fn permission_reply(chosen: Option<&str>) -> Value {
+    match chosen {
+        Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
+        None => json!({"outcome": {"outcome": "cancelled"}}),
+    }
+}
+
 /// A running agent and how it wants its session set up.
 pub struct Launched {
     pub connection: Connection,

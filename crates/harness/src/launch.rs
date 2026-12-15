@@ -150,14 +150,22 @@ fn adapter(dirs: &Dirs, name: &str) -> String {
     }
 }
 
+/// The adapters `npm install --prefix adapters` put next to the running
+/// binary, or in the repo it was built from; `None` leaves them to PATH.
+pub fn installed_adapters() -> Option<PathBuf> {
+    let bin = "adapters/node_modules/.bin";
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(bin)));
+    let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).join(bin);
+    beside.into_iter().chain([repo]).find(|dir| dir.is_dir())
+}
+
 /// The profile's account dir: its `home`, with `~` for the user's home, or
 /// the agent's usual dir (`~/.claude`, `~/.codex`, `~/.grok`).
 fn account_dir(profile: &Profile, dirs: &Dirs) -> PathBuf {
     match &profile.home {
-        Some(home) => match home.strip_prefix("~") {
-            Ok(rest) => dirs.user_home.join(rest),
-            Err(_) => home.clone(),
-        },
+        Some(home) => crate::home::expand(home, &dirs.user_home),
         None => dirs.user_home.join(format!(".{}", profile.agent.name())),
     }
 }

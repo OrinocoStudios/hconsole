@@ -21,6 +21,11 @@ impl Skill {
 
 const SKILL_FILE: &str = "SKILL.md";
 
+/// Where the user's own skills live, in the order `discover` prefers them.
+pub fn user_roots(user_home: &Path) -> [PathBuf; 3] {
+    [".claude/skills", ".agents/skills", ".codex/skills"].map(|r| user_home.join(r))
+}
+
 /// Skills found under `roots`, sorted by name. When two roots hold a skill
 /// with the same name, the earlier root wins.
 pub fn discover(roots: &[PathBuf]) -> Vec<Skill> {

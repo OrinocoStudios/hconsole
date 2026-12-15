@@ -428,3 +428,15 @@ fn the_handoff_names_the_profile_that_ran_out() {
     let handoff = &prompts(&run, "c")[0];
     assert!(handoff.contains("from a,"), "{handoff}");
 }
+
+#[test]
+fn a_permission_reply_selects_the_choice_or_cancels() {
+    assert_eq!(
+        acp::driver::permission_reply(Some("allow")),
+        serde_json::json!({"outcome": {"outcome": "selected", "optionId": "allow"}})
+    );
+    assert_eq!(
+        acp::driver::permission_reply(None),
+        serde_json::json!({"outcome": {"outcome": "cancelled"}})
+    );
+}

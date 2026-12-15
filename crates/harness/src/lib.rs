@@ -9,5 +9,5 @@ pub mod preamble;
 pub mod relay;
 pub mod skills;
 
-mod home;
+pub mod home;
 mod text;

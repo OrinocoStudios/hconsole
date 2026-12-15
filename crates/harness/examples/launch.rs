@@ -26,7 +26,7 @@ fn main() {
         .find(|a| args.first().is_some_and(|name| name == a.name()))
         .unwrap_or_default();
     let user_home = PathBuf::from(std::env::var("HOME").expect("HOME"));
-    let roots = [".claude/skills", ".agents/skills", ".codex/skills"].map(|r| user_home.join(r));
+    let roots = harness::skills::user_roots(&user_home);
     let skills = harness::skills::discover(&roots);
     let inspect = std::env::var("GROK_INSPECT")
         .map(|file| std::fs::read_to_string(file).expect("GROK_INSPECT file"))
@@ -34,7 +34,7 @@ fn main() {
     let dirs = Dirs {
         user_home,
         state: PathBuf::from(args.get(1).expect("state dir")),
-        adapters: installed_adapters(),
+        adapters: harness::launch::installed_adapters(),
     };
     let request = Request {
         base_preamble: "Start every reply with the exact marker [OH].",
@@ -56,13 +56,4 @@ fn main() {
         "auth_method": spec.auth_method, "session_new": spec.session_new,
     });
     println!("{out}");
-}
-
-/// The adapters `npm install --prefix adapters` put in this repo, if any.
-fn installed_adapters() -> Option<PathBuf> {
-    let dir = PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../adapters/node_modules/.bin"
-    ));
-    dir.is_dir().then_some(dir)
 }

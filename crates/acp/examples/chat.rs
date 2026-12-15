@@ -19,7 +19,7 @@ use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Profile};
 use harness::launch::{Dirs, Remote, Request, prepare};
 use harness::skills;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,7 +37,7 @@ fn main() {
     let dirs = Dirs {
         user_home: PathBuf::from(std::env::var("HOME").expect("HOME")),
         state: PathBuf::from(state),
-        adapters: installed_adapters(),
+        adapters: harness::launch::installed_adapters(),
     };
 
     let skills = std::env::var("SKILL_ROOT")
@@ -107,7 +107,7 @@ fn main() {
 
 /// Answers a permission request with the first option whose kind starts with `kind`.
 fn pick(method: &str, params: &Value, kind: &str) -> Result<Value, RpcError> {
-    if method != "session/request_permission" {
+    if method != acp::driver::PERMISSION_METHOD {
         return Err(RpcError::method_not_found(method));
     }
     let options = params["options"].as_array().cloned().unwrap_or_default();
@@ -115,17 +115,7 @@ fn pick(method: &str, params: &Value, kind: &str) -> Result<Value, RpcError> {
         .iter()
         .find(|o| o["kind"].as_str().is_some_and(|k| k.starts_with(kind)))
         .or(options.first());
-    Ok(match chosen {
-        Some(o) => json!({"outcome": {"outcome": "selected", "optionId": o["optionId"]}}),
-        None => json!({"outcome": {"outcome": "cancelled"}}),
-    })
-}
-
-/// The adapters `npm install --prefix adapters` put in this repo, if any.
-fn installed_adapters() -> Option<PathBuf> {
-    let dir = PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../adapters/node_modules/.bin"
-    ));
-    dir.is_dir().then_some(dir)
+    Ok(acp::driver::permission_reply(
+        chosen.and_then(|o| o["optionId"].as_str()),
+    ))
 }

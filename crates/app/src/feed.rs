@@ -1,0 +1,196 @@
+//! What the agent panel shows: the user's prompts, the agent's replies,
+//! its tool calls and notices about relays, built from driver events.
+
+use acp::driver::Event;
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Entry {
+    User(String),
+    Agent(String),
+    Tool {
+        id: String,
+        title: String,
+        status: String,
+    },
+    Notice(String),
+}
+
+#[derive(Debug, Default)]
+pub struct Feed {
+    pub entries: Vec<Entry>,
+}
+
+impl Feed {
+    pub fn user(&mut self, text: &str) {
+        self.entries.push(Entry::User(text.into()));
+    }
+
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.entries.push(Entry::Notice(text.into()));
+    }
+
+    pub fn apply(&mut self, event: &Event) {
+        match event {
+            Event::Update(message) => self.update(&message["params"]["update"]),
+            Event::Relay { from, to } => self.notice(format!("{from} → {to}")),
+            Event::Skipped { profile, reason } => {
+                self.notice(format!("{profile} skipped: {reason}"))
+            }
+        }
+    }
+
+    fn update(&mut self, update: &Value) {
+        let text = |key: &str| update[key].as_str().unwrap_or_default().to_owned();
+        match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => {
+                let chunk = update["content"]["text"].as_str().unwrap_or_default();
+                match self.entries.last_mut() {
+                    Some(Entry::Agent(reply)) => reply.push_str(chunk),
+                    _ => self.entries.push(Entry::Agent(chunk.into())),
+                }
+            }
+            // An update may come for a call never announced: ACP allows it.
+            Some("tool_call" | "tool_call_update") => {
+                let id = text("toolCallId");
+                let known = self.entries.iter_mut().rev().find_map(|e| match e {
+                    Entry::Tool {
+                        id: tool,
+                        title,
+                        status,
+                    } if *tool == id => Some((title, status)),
+                    _ => None,
+                });
+                match known {
+                    Some((title, status)) => {
+                        if let Some(new) = update["title"].as_str() {
+                            *title = new.into();
+                        }
+                        if let Some(new) = update["status"].as_str() {
+                            *status = new.into();
+                        }
+                    }
+                    None => self.entries.push(Entry::Tool {
+                        id,
+                        title: text("title"),
+                        status: text("status"),
+                    }),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn update(update: Value) -> Event {
+        Event::Update(
+            json!({"method": "session/update", "params": {"sessionId": "s", "update": update}}),
+        )
+    }
+
+    fn chunk(text: &str) -> Event {
+        update(
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
+        )
+    }
+
+    #[test]
+    fn streamed_chunks_join_into_one_reply_per_turn() {
+        let mut feed = Feed::default();
+        feed.user("hi");
+        feed.apply(&chunk("Hel"));
+        feed.apply(&chunk("lo."));
+        feed.user("again");
+        feed.apply(&chunk("Yes."));
+        assert_eq!(
+            feed.entries,
+            [
+                Entry::User("hi".into()),
+                Entry::Agent("Hello.".into()),
+                Entry::User("again".into()),
+                Entry::Agent("Yes.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tool_call_is_updated_in_place() {
+        let mut feed = Feed::default();
+        feed.apply(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "remote: read_file", "status": "pending"})));
+        feed.apply(&chunk("Reading."));
+        feed.apply(&update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}),
+        ));
+        assert_eq!(
+            feed.entries,
+            [
+                Entry::Tool {
+                    id: "t1".into(),
+                    title: "remote: read_file".into(),
+                    status: "completed".into()
+                },
+                Entry::Agent("Reading.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_after_a_tool_call_starts_a_new_reply() {
+        let mut feed = Feed::default();
+        feed.apply(&chunk("First."));
+        feed.apply(&update(json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "ls", "status": "pending"})));
+        feed.apply(&chunk("Then."));
+        assert_eq!(feed.entries.len(), 3);
+        assert_eq!(feed.entries[2], Entry::Agent("Then.".into()));
+    }
+
+    #[test]
+    fn an_update_for_an_unseen_tool_call_adds_it() {
+        let mut feed = Feed::default();
+        feed.apply(&update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "t9", "title": "ls", "status": "completed"})));
+        assert_eq!(
+            feed.entries,
+            [Entry::Tool {
+                id: "t9".into(),
+                title: "ls".into(),
+                status: "completed".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn relays_and_skips_become_notices() {
+        let mut feed = Feed::default();
+        feed.apply(&Event::Relay {
+            from: "claude".into(),
+            to: "codex".into(),
+        });
+        feed.apply(&Event::Skipped {
+            profile: "grok".into(),
+            reason: "no login".into(),
+        });
+        assert_eq!(
+            feed.entries,
+            [
+                Entry::Notice("claude → codex".into()),
+                Entry::Notice("grok skipped: no login".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn other_updates_are_ignored() {
+        let mut feed = Feed::default();
+        feed.apply(&update(
+            json!({"sessionUpdate": "available_commands_update", "availableCommands": []}),
+        ));
+        feed.apply(&update(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}})));
+        assert!(feed.entries.is_empty());
+    }
+}

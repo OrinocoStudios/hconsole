@@ -25,7 +25,7 @@ impl Agent {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub agent: AgentConfig,
@@ -61,7 +61,7 @@ impl Profile {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RelayConfig {
     /// Profile names to hand a session to, in turn, when one runs out of
@@ -69,27 +69,27 @@ pub struct RelayConfig {
     pub order: Vec<String>,
 }
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub default: Agent,
 }
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SkillsConfig {
     /// Skill names that are discovered but never handed to an agent.
     pub disabled: Vec<String>,
 }
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HarnessConfig {
     /// File whose text opens every session's system prompt.
     pub preamble: Option<PathBuf>,
 }
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpsConfig {
     /// MCP servers (and Grok plugins) an agent may start; every other one
@@ -117,11 +117,48 @@ impl Config {
         profiles.sort_by_key(|p| p.agent != self.agent.default);
         profiles.into_iter().map(|p| p.name).collect()
     }
+
+    /// The profiles in relay order; names in `relay.order` with no profile are skipped.
+    pub fn ordered_profiles(&self) -> Vec<Profile> {
+        let profiles = self.profiles();
+        self.relay_order()
+            .iter()
+            .filter_map(|name| profiles.iter().find(|p| &p.name == name).cloned())
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_follow_the_relay_order() {
+        let config = Config::from_toml(
+            "[[profiles]]\nname = \"claude-2\"\nagent = \"claude\"\nhome = \"~/.claude-2\"\n\
+             [[profiles]]\nname = \"codex\"\nagent = \"codex\"\n\
+             [relay]\norder = [\"codex\", \"ghost\", \"claude-2\"]\n",
+        )
+        .unwrap();
+        let names: Vec<String> = config
+            .ordered_profiles()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["codex", "claude-2"]);
+    }
+
+    #[test]
+    fn by_default_the_default_agent_goes_first() {
+        let config = Config::from_toml("[agent]\ndefault = \"codex\"\n").unwrap();
+        let agents: Vec<Agent> = config
+            .ordered_profiles()
+            .into_iter()
+            .map(|p| p.agent)
+            .collect();
+        assert_eq!(agents[0], Agent::Codex);
+        assert_eq!(agents.len(), 3);
+    }
 
     #[test]
     fn empty_file_gives_defaults() {

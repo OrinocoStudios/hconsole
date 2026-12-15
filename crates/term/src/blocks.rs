@@ -225,6 +225,9 @@ pub struct Recorder {
     /// the next prompt (.zshrc errors, job notices). The prompt hides the
     /// live terminal, so it becomes a card of its own.
     idle: Option<Running>,
+    /// The last directory reported; only our own prompt mark confirms it,
+    /// so a nested or remote shell's OSC 7 is dropped.
+    cwd: Option<String>,
 }
 
 impl Default for Recorder {
@@ -238,7 +241,8 @@ impl Recorder {
         Self {
             scanner: Scanner::with_token(token),
             running: None,
-            idle: Some(Running::new(String::new())),
+            idle: Some(Running::idle()),
+            cwd: None,
         }
     }
 
@@ -251,9 +255,10 @@ impl Recorder {
             }
             start = end;
             match mark {
-                Mark::Cwd(path) => recorded.cwd = Some(path),
+                Mark::Cwd(path) => self.cwd = Some(path),
                 Mark::Prompt => {
                     recorded.phase = Some(Phase::Prompt);
+                    recorded.cwd = self.cwd.take().or(recorded.cwd);
                     // What came before is in a card now: clear it away.
                     recorded.prompt_at = Some(end);
                     let idle = self.idle.take().map(|idle| idle.finish(None));
@@ -268,12 +273,13 @@ impl Recorder {
                         .extend(self.running.take().map(|r| r.finish(None)));
                     self.running = Some(Running::new(command));
                     self.idle = None;
+                    self.cwd = None;
                     recorded.phase = Some(Phase::Running);
                 }
                 Mark::Done(exit) => {
                     if let Some(running) = self.running.take() {
                         recorded.finished.push(running.finish(exit));
-                        self.idle = Some(Running::new(String::new()));
+                        self.idle = Some(Running::idle());
                     }
                 }
             }
@@ -289,6 +295,8 @@ impl Recorder {
 /// back, so this only bounds memory, not line length.
 const COLUMNS: usize = 200;
 const SCREEN_LINES: usize = 24;
+/// History kept for output outside commands.
+const IDLE_LINES: usize = 200;
 
 /// A command still running, with its own terminal for its output.
 struct Running {
@@ -296,12 +304,24 @@ struct Running {
     term: Term<VoidListener>,
     parser: Processor,
     newlines: usize,
+    /// Lines of history the term keeps.
+    history: usize,
 }
 
 impl Running {
     fn new(command: String) -> Self {
+        Self::with_history(command, MAX_LINES)
+    }
+
+    /// Output outside commands: a shell without marks never ends it, so it
+    /// keeps far less.
+    fn idle() -> Self {
+        Self::with_history(String::new(), IDLE_LINES)
+    }
+
+    fn with_history(command: String, history: usize) -> Self {
         let config = Config {
-            scrolling_history: MAX_LINES,
+            scrolling_history: history,
             ..Config::default()
         };
         let size = TermSize::new(COLUMNS, SCREEN_LINES);
@@ -310,6 +330,7 @@ impl Running {
             term: Term::new(config, &size, VoidListener),
             parser: Processor::new(),
             newlines: 0,
+            history,
         }
     }
 
@@ -321,13 +342,13 @@ impl Running {
     fn finish(self, exit: Option<i32>) -> Block {
         let mut lines = lines(&self.term);
         // Once history is full, lines fell off its top: count them by newline.
-        let history_full = self.term.grid().history_size() >= MAX_LINES;
+        let history_full = self.term.grid().history_size() >= self.history;
         let seen = if history_full {
             lines.len().max(self.newlines)
         } else {
             lines.len()
         };
-        lines.drain(..lines.len().saturating_sub(MAX_LINES));
+        lines.drain(..lines.len().saturating_sub(self.history));
         Block {
             command: self.command,
             exit,
@@ -633,6 +654,15 @@ mod tests {
         assert!(recorded.finished.is_empty());
         recorder.feed(b"\x1b]133;C;true\x07\x1b]133;D;0\x07");
         assert!(recorder.feed(A).finished.is_empty());
+    }
+
+    #[test]
+    fn only_a_prompt_mark_confirms_the_directory() {
+        let mut recorder = Recorder::default();
+        let ssh = b"\x1b]133;C;ssh h\x07\x1b]7;file://h/remote\x07";
+        assert_eq!(recorder.feed(ssh).cwd, None);
+        let back = b"\x1b]133;D;0\x07\x1b]7;file://mac/local\x07\x1b]133;A\x07";
+        assert_eq!(recorder.feed(back).cwd.as_deref(), Some("/local"));
     }
 
     #[test]

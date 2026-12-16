@@ -79,20 +79,18 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         mcps,
         ..
     } = config;
-    // `grok inspect` costs a process start: only pay it once Grok launches.
-    let grok_plugins = OnceLock::new();
     let launch_dir = cwd.clone();
     let launcher = move |profile: &Profile, handler: Arc<dyn Handler>| {
-        let grok_plugins: &[String] = match profile.agent {
-            Agent::Grok => grok_plugins.get_or_init(grok_process_plugins),
-            _ => &[],
+        let grok_plugins = match profile.agent {
+            Agent::Grok => grok_process_plugins(),
+            _ => Vec::new(),
         };
         let request = Request {
             base_preamble: &preamble,
             skills: &skills,
             disabled_skills: &skills_config.disabled,
             enabled_mcps: &mcps.enabled,
-            grok_process_plugins: grok_plugins,
+            grok_process_plugins: &grok_plugins,
             claude_mode: agent_config.claude_mode.as_deref(),
             remote: remote.clone(),
         };
@@ -128,15 +126,29 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
     }
 }
 
-/// Grok plugins that start processes, from `grok inspect --json`.
+/// Grok plugins that start processes, from `grok inspect --json`: run
+/// once per app run, as it costs a process start, and kept in memory only.
+/// A failed inspect is not kept, so the next launch asks again.
 fn grok_process_plugins() -> Vec<String> {
-    Process::new("grok")
+    static KNOWN: OnceLock<Vec<String>> = OnceLock::new();
+    if let Some(known) = KNOWN.get() {
+        return known.clone();
+    }
+    let inspected = Process::new("grok")
         .args(["inspect", "--json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map(|out| harness::grok_home::process_plugins(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or_default()
+        .ok()
+        .filter(|out| out.status.success());
+    match inspected {
+        Some(out) => KNOWN
+            .get_or_init(|| {
+                harness::grok_home::process_plugins(&String::from_utf8_lossy(&out.stdout))
+            })
+            .clone(),
+        None => Vec::new(),
+    }
 }
 
 /// A permission the agent asks for: what for, and the options' ids and labels.

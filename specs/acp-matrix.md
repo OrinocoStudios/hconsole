@@ -9,7 +9,7 @@ How each agent CLI behaves behind the harness. Probes: `tools/acp_probe.py`
 | codex (`@agentclientprotocol/codex-acp` 2.14.1) | none needed | `CODEX_CONFIG={"developer_instructions": ...}` | pending (global MCPs still load) | no |
 | claude (`@agentclientprotocol/claude-agent-acp` 0.117.1) | none needed (subscription via Claude Code) | `session/new.systemPrompt {mode: "append"}` | `_meta.claudeCode.options.settingSources: []`: 88.9k → 33.7k tokens | no |
 
-SSH: Grok uses the client's fs/terminal. Claude and Codex get a remote-tools
+SSH: Grok would use the client's fs/terminal, but the client does not offer them yet, so Grok is refused over SSH (see below). Claude and Codex get a remote-tools
 MCP server and their native tools off (Claude `disallowedTools`; Codex
 `features.shell_tool/unified_exec/apply_patch_freeform = false`). Verified with
 a simulated remote; the real SSH transport is not tested yet.
@@ -65,3 +65,26 @@ Open:
 - Timeout: el host lo para (`timeout -k 2 N`, sale 124) y el Mac mata el grupo de procesos 5 s después si el host no puede.
 - Probado en el homelab: Claude (skill → escribe `handshake.txt` → lee `notes.txt` → `uname -n`), relevo a Codex que edita el fichero en remoto; carpeta local vacía; `sleep` cortado sin quedar vivo en el host.
 - Pendiente: llamadas a tools en serie (una `run_command` larga bloquea las demás); hosts con shell de login csh/tcsh y scripts de varias líneas.
+
+## Pendientes del harness (2026-12-16)
+
+- **Grok por SSH: bloqueado.** El cliente anuncia `fs`/`terminal` = false, así
+  que Grok usa sus herramientas propias: en una sesión SSH ejecutó `uname -n`
+  en el Mac. Hasta enrutar `fs/*` y `terminal/*` al host, `prepare` rechaza
+  Grok en SSH y el relevo lo salta con aviso.
+- **Login perdido = relevo.** ACP `authRequired` (-32000, solo lo usa el SDK
+  para eso en los dos adaptadores), `auth_required` en `_meta`, y los textos
+  de Claude ("Invalid API key · Please run /login", "OAuth token has
+  expired"). Real: perfil Claude con `CLAUDE_CONFIG_DIR` vacío → falla el
+  primer prompt → relevo a Codex con `why: NoLogin`.
+- **MCP de Claude.** El adaptador anuncia `mcpCapabilities` http, sse y acp.
+  Los de `~/.claude.json` (ámbito de usuario) que nombre `[mcps] enabled` van
+  en `session/new`. Real: `enabled = ["obsidian"]` → Claude ve solo
+  `obsidian`; sin lista, ninguno.
+- **Tools remotas en paralelo.** El servidor atiende `tools/call` en hilos
+  (máx. 6). En la práctica ni Claude ni Codex solaparon dos `run_command`:
+  Claude solo paraleliza herramientas `readOnlyHint` (ya marcadas
+  `read_file`, `read_skill`).
+- **csh/tcsh.** El script viaja como una palabra de caracteres planos con
+  escapes octales que `sh` decodifica con `printf %b`; probado con `/bin/csh`
+  y `/bin/tcsh` (csh expande `!` incluso con `-c`).

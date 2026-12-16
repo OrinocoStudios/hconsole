@@ -54,8 +54,8 @@ pub struct Request<'a> {
     /// Claude's permission mode (`default`, `auto`, …); `None` keeps the
     /// adapter's, which is `auto`.
     pub claude_mode: Option<&'a str>,
-    /// Remote tools for an SSH session. Grok needs none: it routes its own
-    /// file and terminal calls through the ACP client.
+    /// Remote tools for an SSH session. Grok gets none and does not start:
+    /// its own file and terminal tools would run on this machine.
     pub remote: Option<Remote>,
 }
 
@@ -137,6 +137,11 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
                 session_new: json!({ "mcpServers": remote() }),
                 ..LaunchSpec::default()
             }
+        }
+        Agent::Grok if over_ssh => {
+            return Err(io::Error::other(
+                "grok aún no trabaja por SSH: sus herramientas correrían en este Mac",
+            ));
         }
         Agent::Grok => {
             let setup = GrokSetup {
@@ -486,6 +491,13 @@ mod tests {
     }
 
     #[test]
+    fn grok_does_not_start_over_ssh_where_its_tools_would_run_here() {
+        let f = fixture();
+        let err = prepare(&Profile::of(Agent::Grok), &f.dirs, &request(&f, &[], true)).unwrap_err();
+        assert!(err.to_string().contains("SSH"), "{err}");
+    }
+
+    #[test]
     fn claude_gets_only_the_enabled_mcps_of_the_user_and_hears_of_unknown_ones() {
         let f = fixture();
         fs::write(
@@ -616,7 +628,7 @@ mod tests {
         let s = prepare(
             &Profile::of(Agent::Grok),
             &f.dirs,
-            &request(&f, &["video".into()], true),
+            &request(&f, &["video".into()], false),
         )
         .unwrap();
         assert_eq!(

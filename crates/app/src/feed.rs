@@ -71,7 +71,7 @@ impl Feed {
             Event::Relay { from, to, why } => self.notice(match why {
                 Why::OutOfQuota => format!("{from} sin cuota → {to}"),
                 Why::NoLogin => format!("{from} sin login → {to}"),
-                Why::Asked => format!("{from} → {to}"),
+                Why::Asked | Why::Failed => format!("{from} → {to}"),
             }),
             Event::Notice(text) => self.notice(text.clone()),
             Event::Skipped { profile, reason } => {

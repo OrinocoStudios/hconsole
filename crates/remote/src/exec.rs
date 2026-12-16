@@ -68,7 +68,7 @@ impl Ssh {
         let mut cmd = self.ssh();
         cmd.args(["-o", "ControlMaster=auto", &self.host, "--"]);
         cmd.arg(format!(
-            "sh -c 'eval \"$(printf %b \"$1\")\"' sh '{}'",
+            "sh -c 'x=$1; set --; eval \"$(printf %b \"$x\")\"' sh '{}'",
             octal_escaped(script)
         ));
         cmd

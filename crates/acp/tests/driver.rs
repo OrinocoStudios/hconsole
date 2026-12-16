@@ -339,7 +339,20 @@ fn a_profile_that_cannot_log_in_is_skipped() {
     run.driver.prompt("hi").unwrap();
 
     assert_eq!(run.driver.active(), "d");
-    let skipped: Vec<String> = events(&run)
+    let seen = events(&run);
+    let relays: Vec<(String, Why)> = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Relay { from, why, .. } => Some((from.clone(), *why)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        relays,
+        [("a".into(), Why::OutOfQuota), ("c".into(), Why::Failed)],
+        "c is not said to be out of quota"
+    );
+    let skipped: Vec<String> = seen
         .into_iter()
         .filter_map(|e| match e {
             Event::Skipped { profile, .. } => Some(profile),

@@ -182,9 +182,15 @@ fn claude_mcps(user_home: &Path, enabled: &[String]) -> (Vec<Value>, Vec<String>
     let mut servers = Vec::new();
     let mut notes = Vec::new();
     for name in enabled {
-        match acp_mcp(name, &defined[name]) {
+        let def = &defined[name];
+        match acp_mcp(name, def) {
             Some(server) => servers.push(server),
-            None => notes.push(format!("claude no tiene el MCP «{name}» en ~/.claude.json")),
+            None if def.is_null() => {
+                notes.push(format!("claude no tiene el MCP «{name}» en ~/.claude.json"))
+            }
+            None => notes.push(format!(
+                "el MCP «{name}» de ~/.claude.json no se puede usar"
+            )),
         }
     }
     (servers, notes)
@@ -197,7 +203,10 @@ fn acp_mcp(name: &str, def: &Value) -> Option<Value> {
         map.as_object()
             .into_iter()
             .flatten()
-            .map(|(k, v)| json!({"name": k, "value": v.as_str().unwrap_or_default()}))
+            .map(|(k, v)| {
+                let value = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+                json!({"name": k, "value": value})
+            })
             .collect()
     };
     match def["type"].as_str() {

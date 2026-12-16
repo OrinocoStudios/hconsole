@@ -13,6 +13,8 @@ pub enum Why {
     NoLogin,
     /// The user moved it.
     Asked,
+    /// It failed as it took over (its own reason was shown when skipped).
+    Failed,
 }
 
 impl Why {
@@ -22,6 +24,7 @@ impl Why {
             Why::OutOfQuota => ", which ran out of quota",
             Why::NoLogin => ", which lost its login",
             Why::Asked => ", at the user's request",
+            Why::Failed => ", which failed as it took over",
         }
     }
 }
@@ -57,11 +60,11 @@ const QUOTA: Signs = Signs {
 /// A login that is missing, expired or revoked.
 const LOGIN: Signs = Signs {
     codes: &["auth_required", "unauthorized"],
+    // Claude's own synthetic texts, whole enough not to open a normal reply.
     openings: &[
+        "invalid api key · please run /login",
         "please run /login",
-        "invalid api key",
         "oauth token has expired",
-        "authentication required",
     ],
 };
 
@@ -72,21 +75,23 @@ const AUTH_REQUIRED: i64 = -32000;
 /// quota or of a login, and which; quota wins when both show. Only where the
 /// adapters report it is looked at: the error of a response, the `_meta` of
 /// a prompt result or session update, and the opening of the agent's text.
+/// A tool update's `_meta` carries the tool's output, not the agent's state.
 pub fn stop_signal(message: &Value) -> Option<Why> {
     let update = &message["params"]["update"];
+    let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+    let update_meta = match kind {
+        "tool_call" | "tool_call_update" => &Value::Null,
+        _ => &update["_meta"],
+    };
     let shows = |signs: &Signs| {
-        if update["sessionUpdate"] == "agent_message_chunk" {
+        if kind == "agent_message_chunk" {
             return update["content"]["text"]
                 .as_str()
                 .is_some_and(|text| signs.open(text));
         }
-        [
-            &message["error"],
-            &message["result"]["_meta"],
-            &update["_meta"],
-        ]
-        .into_iter()
-        .any(|value| signs.carried_by(value))
+        [&message["error"], &message["result"]["_meta"], update_meta]
+            .into_iter()
+            .any(|value| signs.carried_by(value))
     };
     if shows(&QUOTA) {
         Some(Why::OutOfQuota)
@@ -214,6 +219,21 @@ mod tests {
         assert_eq!(
             stop_signal(&chunk("To fix it, please run /login again later.")),
             None
+        );
+        assert_eq!(
+            stop_signal(&chunk("Authentication required means a 401.")),
+            None
+        );
+        assert_eq!(
+            stop_signal(&chunk("Invalid API key errors come from…")),
+            None
+        );
+        let tool_meta = json!({"params": {"update": {"sessionUpdate": "tool_call_update",
+            "_meta": {"claudeCode": {"toolResponse": {"stdout": "{\"error\":\"unauthorized\"}"}}}}}});
+        assert_eq!(
+            stop_signal(&tool_meta),
+            None,
+            "a tool's output is not the agent's state"
         );
         let tool_output = json!({"params": {"update": {"sessionUpdate": "tool_call_update",
             "content": [{"content": {"text": "const CODES = [\"quota_exhausted\", \"auth_required\"];"}}]}}});

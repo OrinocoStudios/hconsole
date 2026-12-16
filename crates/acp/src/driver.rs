@@ -108,6 +108,7 @@ impl<L: Launcher> Driver<L> {
         let recorder = Arc::new(Recorder {
             transcript: Mutex::default(),
             stopped: Mutex::default(),
+            noted: Mutex::default(),
             first_chunk: AtomicBool::new(true),
             muted: AtomicBool::new(false),
             events,
@@ -199,15 +200,26 @@ impl<L: Launcher> Driver<L> {
                 }),
                 (_, Some(why), _) => left = Some((active.clone(), why)),
             }
+            // Why the active profile leaves: its own reason, or the
+            // failure just shown when it was skipped.
+            let hop = match stopped {
+                Some(why) if left.as_ref().is_some_and(|(p, _)| *p == active) => why,
+                _ => Why::Failed,
+            };
             self.exhausted.insert(active);
             let from = left.clone().expect("set on the first relay");
-            message = self.hand_over(text, &from)?;
+            message = self.hand_over(text, &from, hop)?;
         }
     }
 
     /// Moves the session to the next profile that comes up, and returns
     /// what to prompt it with; `left` is the profile the work comes from.
-    fn hand_over(&mut self, text: &str, left: &(String, Why)) -> Result<String, DriveError> {
+    fn hand_over(
+        &mut self,
+        text: &str,
+        left: &(String, Why),
+        hop: Why,
+    ) -> Result<String, DriveError> {
         loop {
             let next = relay::next_profile(&self.order, self.active(), &self.exhausted)
                 .ok_or(DriveError::Exhausted)?;
@@ -219,7 +231,7 @@ impl<L: Launcher> Driver<L> {
             if let Some((live, resumed)) =
                 skip_on_error(opened, &profile, &self.recorder, &mut self.exhausted)
             {
-                self.take_over(live, left.1);
+                self.take_over(live, hop);
                 return Ok(if resumed {
                     text.to_owned()
                 } else {
@@ -290,7 +302,9 @@ fn open(
 ) -> Result<(Live, bool), DriveError> {
     let Launched { connection, spec } = launcher.launch(profile, recorder.clone())?;
     for note in &spec.notes {
-        recorder.emit(Event::Notice(note.clone()));
+        if recorder.noted.lock().unwrap().insert(note.clone()) {
+            recorder.emit(Event::Notice(note.clone()));
+        }
     }
     let init = connection.request("initialize", initialize())?;
     if let Some(method) = &spec.auth_method {
@@ -354,6 +368,8 @@ struct Recorder {
     transcript: Mutex<Transcript>,
     /// Why the agent stopped this turn, when it said so in an update.
     stopped: Mutex<Option<Why>>,
+    /// Launch notes already shown, so a relay does not repeat them.
+    noted: Mutex<HashSet<String>>,
     /// Whether the next agent text opens its turn: only an opening can be
     /// a usage-limit or login message, as chunks split text anywhere.
     first_chunk: AtomicBool,

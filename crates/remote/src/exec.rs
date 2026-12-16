@@ -60,10 +60,17 @@ impl Ssh {
         }
     }
 
+    /// `ssh` running `script` with `sh` on the host, whatever the user's
+    /// login shell there: the script travels as one word of plain
+    /// characters (csh would choke on newlines and expand `!`), which `sh`
+    /// turns back with `printf %b`.
     pub fn command(&self, script: &str) -> Command {
         let mut cmd = self.ssh();
         cmd.args(["-o", "ControlMaster=auto", &self.host, "--"]);
-        cmd.arg(format!("sh -c {}", quote(script)));
+        cmd.arg(format!(
+            "sh -c 'eval \"$(printf %b \"$1\")\"' sh '{}'",
+            octal_escaped(script)
+        ));
         cmd
     }
 
@@ -139,6 +146,20 @@ pub fn bounded(script: &str, timeout: Duration) -> String {
     format!(
         "if command -v timeout >/dev/null 2>&1; then exec timeout -k 2 {secs} sh -c {q}; else exec sh -c {q}; fi"
     )
+}
+
+/// `text` for `printf %b`, every byte but plain ones as `\0ooo`.
+fn octal_escaped(text: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b" _./,:=+-@".contains(&b);
+    let mut out = String::with_capacity(text.len());
+    for &b in text.as_bytes() {
+        if plain(b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("\\0{b:03o}"));
+        }
+    }
+    out
 }
 
 /// `text` as one POSIX shell word.

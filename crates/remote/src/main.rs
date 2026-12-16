@@ -32,7 +32,7 @@ fn main() -> ExitCode {
         root,
         skills,
     };
-    match mcp::serve(&tools, io::stdin().lock(), io::stdout().lock()) {
+    match mcp::serve(&tools, io::stdin().lock(), io::stdout()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("orinoco-remote: {e}");

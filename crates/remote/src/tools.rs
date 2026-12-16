@@ -29,9 +29,11 @@ pub struct Tools<E> {
 pub fn list() -> Value {
     let string = json!({"type": "string"});
     let schema = |props: Value, required: &[&str]| json!({"type": "object", "properties": props, "required": required});
+    // Clients run read-only tools side by side.
+    let reads = json!({"readOnlyHint": true});
     json!({"tools": [
         {"name": "read_file", "description": "Read a text file on the session's host.",
-         "inputSchema": schema(json!({"path": string}), &["path"])},
+         "inputSchema": schema(json!({"path": string}), &["path"]), "annotations": reads},
         {"name": "write_file", "description": "Write a text file on the session's host, creating its dirs.",
          "inputSchema": schema(json!({"path": string, "content": string}), &["path", "content"])},
         {"name": "edit_file", "description": "Replace the one occurrence of old_string with new_string in a file on the session's host.",
@@ -39,7 +41,7 @@ pub fn list() -> Value {
         {"name": "run_command", "description": "Run a shell command on the session's host, in the session's dir.",
          "inputSchema": schema(json!({"command": string, "timeout_secs": {"type": "integer", "maximum": MAX_COMMAND_SECS}}), &["command"])},
         {"name": READ_SKILL_TOOL, "description": "Read one of the user's skills by name.",
-         "inputSchema": schema(json!({"name": string}), &["name"])},
+         "inputSchema": schema(json!({"name": string}), &["name"]), "annotations": reads},
     ]})
 }
 

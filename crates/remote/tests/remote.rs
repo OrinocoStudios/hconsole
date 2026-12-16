@@ -174,6 +174,9 @@ fn every_listed_tool_has_a_schema() {
     );
     for tool in list["tools"].as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["type"], "object");
+        let read_only = tool["annotations"]["readOnlyHint"] == true;
+        let reads = ["read_file", "read_skill"].contains(&tool["name"].as_str().unwrap());
+        assert_eq!(read_only, reads, "{}", tool["name"]);
     }
 }
 
@@ -206,6 +209,61 @@ fn speaks_mcp() {
 }
 
 #[test]
+fn tool_calls_run_side_by_side() {
+    let dir = TempDir::new().unwrap();
+    let call = |id: u32| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "run_command", "arguments": {"command": format!("sleep 1; echo done{id}")}}})
+        .to_string()
+    };
+    let input = format!("{}\n{}\n", call(1), call(2));
+    let mut out = Vec::new();
+    let started = Instant::now();
+    serve(&tools(&dir), input.as_bytes(), &mut out).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(1800),
+        "two 1 s commands took {:?}",
+        started.elapsed()
+    );
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for id in [1, 2] {
+        let reply = replies.iter().find(|r| r["id"] == id).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&format!("done{id}")), "{text}");
+    }
+}
+
+#[test]
+fn the_remote_command_survives_a_csh_login_shell() {
+    let script = "printf '%s\\n' \"it's\" 'a\\b' '!x'\necho $((1 + 1))";
+    let expected = "it's\na\\b\n!x\n2\n";
+    let remote = Ssh::new("host").command(script);
+    let line = remote
+        .get_args()
+        .last()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    for shell in ["/bin/sh", "/bin/csh", "/bin/tcsh"] {
+        let out = std::process::Command::new(shell)
+            .args(["-c", &line])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            expected,
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
 fn serves_line_by_line_until_eof() {
     let dir = TempDir::new().unwrap();
     let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\nnot json\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
@@ -234,7 +292,8 @@ fn ssh_never_prompts_and_reuses_one_connection() {
         assert!(args.iter().any(|a| a == option), "{option} in {args:?}");
     }
     let host = args.iter().position(|a| a == "homelab").expect("host");
-    assert_eq!(args[host + 1..], ["--", "sh -c 'echo hi'"]);
+    assert_eq!(args[host + 1].as_str(), "--");
+    assert_eq!(args.len(), host + 3, "one word for the host's shell");
 }
 
 #[test]

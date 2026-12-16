@@ -73,6 +73,7 @@ impl Feed {
                 Why::NoLogin => format!("{from} sin login → {to}"),
                 Why::Asked => format!("{from} → {to}"),
             }),
+            Event::Notice(text) => self.notice(text.clone()),
             Event::Skipped { profile, reason } => {
                 self.notice(format!("{profile} skipped: {reason}"))
             }

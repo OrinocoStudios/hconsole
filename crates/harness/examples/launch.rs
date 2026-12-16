@@ -52,9 +52,25 @@ fn main() {
     let spec = prepare(&profile, &dirs, &request).expect("prepare");
     let env: serde_json::Map<String, serde_json::Value> =
         spec.env.into_iter().map(|(k, v)| (k, v.into())).collect();
+    let mut session_new = spec.session_new;
+    // MCP headers and env can hold tokens: never print their values.
+    for server in session_new["mcpServers"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        for key in ["headers", "env"] {
+            let pairs = server
+                .get_mut(key)
+                .and_then(serde_json::Value::as_array_mut);
+            for pair in pairs.into_iter().flatten() {
+                pair["value"] = "<redacted>".into();
+            }
+        }
+    }
     let out = serde_json::json!({
         "program": spec.program, "args": spec.args, "env": env,
-        "auth_method": spec.auth_method, "session_new": spec.session_new,
+        "auth_method": spec.auth_method, "session_new": session_new, "notes": spec.notes,
     });
     println!("{out}");
 }

@@ -5,8 +5,8 @@
 //! SSH only with the remote tools. Values come from the 2026-12-14 spikes.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use config::{Agent, Profile};
 use serde_json::{Value, json};
@@ -71,6 +71,9 @@ pub struct LaunchSpec {
     /// ACP session mode to set once the session is open; `None` keeps the
     /// agent's own.
     pub mode: Option<String>,
+    /// What the user should hear about this launch (an enabled MCP the
+    /// agent does not define, …).
+    pub notes: Vec<String>,
 }
 
 pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<LaunchSpec> {
@@ -102,11 +105,14 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
             // claude.ai connectors (Gmail, Slack, …) come with the account,
             // not the settings: only `[mcps] enabled` may add tools.
             env.push(("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()));
+            let (mut servers, notes) = claude_mcps(&dirs.user_home, request.enabled_mcps);
+            servers.splice(0..0, remote());
             LaunchSpec {
                 program: adapter(dirs, "claude-agent-acp"),
                 env,
+                notes,
                 session_new: json!({
-                    "mcpServers": remote(),
+                    "mcpServers": servers,
                     "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": indexed()}]},
                     "_meta": {"claudeCode": {"options": options}},
                 }),
@@ -152,6 +158,55 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
             }
         }
     })
+}
+
+/// The user's Claude MCP servers (`~/.claude.json`, user scope, the usual
+/// account's for every Claude profile) that `enabled` names, in its order,
+/// as ACP `session/new` entries; with a note for each name Claude does not
+/// define. Their headers and env can hold tokens: they go only to the
+/// adapter, in `session/new`.
+fn claude_mcps(user_home: &Path, enabled: &[String]) -> (Vec<Value>, Vec<String>) {
+    if enabled.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let config: Value = fs::read_to_string(user_home.join(".claude.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let defined = &config["mcpServers"];
+    let mut servers = Vec::new();
+    let mut notes = Vec::new();
+    for name in enabled {
+        match acp_mcp(name, &defined[name]) {
+            Some(server) => servers.push(server),
+            None => notes.push(format!("claude no tiene el MCP «{name}» en ~/.claude.json")),
+        }
+    }
+    (servers, notes)
+}
+
+/// One Claude MCP definition as an ACP server; `None` when there is none.
+fn acp_mcp(name: &str, def: &Value) -> Option<Value> {
+    // ACP wants maps as `[{name, value}]`.
+    let pairs = |map: &Value| -> Value {
+        map.as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| json!({"name": k, "value": v.as_str().unwrap_or_default()}))
+            .collect()
+    };
+    match def["type"].as_str() {
+        Some(kind @ ("http" | "sse")) => Some(json!({
+            "type": kind, "name": name, "url": def["url"].as_str()?, "headers": pairs(&def["headers"]),
+        })),
+        None | Some("stdio") => Some(json!({
+            "name": name,
+            "command": def["command"].as_str()?,
+            "args": def["args"].as_array().cloned().unwrap_or_default(),
+            "env": pairs(&def["env"]),
+        })),
+        Some(_) => None,
+    }
 }
 
 /// An adapter's program: in the installed dir if there is one, else on `PATH`.
@@ -248,7 +303,6 @@ fn remote_server(remote: &Remote, skills: &[&Skill]) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::Path;
 
     use super::*;
@@ -429,6 +483,40 @@ mod tests {
             home: Some(home.to_path_buf()),
             ..Profile::of(agent)
         }
+    }
+
+    #[test]
+    fn claude_gets_only_the_enabled_mcps_of_the_user_and_hears_of_unknown_ones() {
+        let f = fixture();
+        fs::write(
+            f.dirs.user_home.join(".claude.json"),
+            r#"{"mcpServers": {
+                "obsidian": {"type": "http", "url": "http://127.0.0.1:27123/mcp/",
+                             "headers": {"Authorization": "Bearer t"}},
+                "pencil": {"type": "stdio", "command": "pencil", "args": ["mcp"],
+                           "env": {"KEY": "v"}},
+                "aws": {"command": "aws-mcp"}
+            }}"#,
+        )
+        .unwrap();
+        let enabled = ["pencil", "obsidian", "ghost"].map(String::from);
+        let request = Request {
+            enabled_mcps: &enabled,
+            ..request(&f, &[], false)
+        };
+        let s = prepare(&Profile::of(Agent::Claude), &f.dirs, &request).unwrap();
+
+        assert_eq!(
+            s.session_new["mcpServers"],
+            json!([
+                {"name": "pencil", "command": "pencil", "args": ["mcp"],
+                 "env": [{"name": "KEY", "value": "v"}]},
+                {"type": "http", "name": "obsidian", "url": "http://127.0.0.1:27123/mcp/",
+                 "headers": [{"name": "Authorization", "value": "Bearer t"}]},
+            ])
+        );
+        assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
+        assert!(s.notes[0].contains("ghost"));
     }
 
     #[test]

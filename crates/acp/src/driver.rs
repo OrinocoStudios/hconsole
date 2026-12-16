@@ -26,6 +26,8 @@ pub enum Event {
     Relay { from: String, to: String, why: Why },
     /// A profile could not take the session over.
     Skipped { profile: String, reason: String },
+    /// Something about a launch the user should know.
+    Notice(String),
 }
 
 #[derive(Debug)]
@@ -287,6 +289,9 @@ fn open(
     previous: Option<(Agent, &str)>,
 ) -> Result<(Live, bool), DriveError> {
     let Launched { connection, spec } = launcher.launch(profile, recorder.clone())?;
+    for note in &spec.notes {
+        recorder.emit(Event::Notice(note.clone()));
+    }
     let init = connection.request("initialize", initialize())?;
     if let Some(method) = &spec.auth_method {
         connection.request("authenticate", json!({"methodId": method}))?;

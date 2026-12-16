@@ -60,13 +60,16 @@ fn main() {
         root: std::env::var("REMOTE_ROOT").unwrap_or_else(|_| "~".into()),
     });
 
+    let enabled_mcps: Vec<String> = std::env::var("ENABLED_MCPS")
+        .map(|names| names.split(',').map(String::from).collect())
+        .unwrap_or_default();
     let launch_dir = cwd.clone();
     let launcher = move |profile: &Profile, handler: Arc<dyn Handler>| {
         let request = Request {
             base_preamble: "Keep replies to one short sentence.",
             skills: &skills,
             disabled_skills: &[],
-            enabled_mcps: &[],
+            enabled_mcps: &enabled_mcps,
             grok_process_plugins: &[],
             claude_mode: None,
             remote: remote.clone(),

@@ -1,6 +1,6 @@
 //! Global configuration, read from `~/.config/orinoco-term/config.toml`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -122,6 +122,36 @@ impl Config {
         profiles.into_iter().map(|p| p.name).collect()
     }
 
+    /// The config with `~` in its paths meaning `user_home`.
+    pub fn resolved(mut self, user_home: &Path) -> Self {
+        for profile in &mut self.profiles {
+            profile.home = profile.home.take().map(|home| expand(&home, user_home));
+        }
+        self.harness.preamble = self.harness.preamble.take().map(|p| expand(&p, user_home));
+        self
+    }
+
+    /// What in the config does nothing: relay names without a profile, and
+    /// profiles named twice (the first one wins).
+    pub fn warnings(&self) -> Vec<String> {
+        let profiles = self.profiles();
+        let mut warnings = Vec::new();
+        for (i, profile) in profiles.iter().enumerate() {
+            if profiles[..i].iter().any(|p| p.name == profile.name) {
+                warnings.push(format!(
+                    "perfil «{}» repetido: vale el primero",
+                    profile.name
+                ));
+            }
+        }
+        for name in &self.relay.order {
+            if !profiles.iter().any(|p| &p.name == name) {
+                warnings.push(format!("relay.order: «{name}» no es ningún perfil"));
+            }
+        }
+        warnings
+    }
+
     /// The profiles in relay order; names in `relay.order` with no profile are skipped.
     pub fn ordered_profiles(&self) -> Vec<Profile> {
         let profiles = self.profiles();
@@ -129,6 +159,14 @@ impl Config {
             .iter()
             .filter_map(|name| profiles.iter().find(|p| &p.name == name).cloned())
             .collect()
+    }
+}
+
+/// `path` with a leading `~` meaning the user's home.
+pub fn expand(path: &Path, user_home: &Path) -> PathBuf {
+    match path.strip_prefix("~") {
+        Ok(rest) => user_home.join(rest),
+        Err(_) => path.to_path_buf(),
     }
 }
 
@@ -150,6 +188,38 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert_eq!(names, ["codex", "claude-2"]);
+    }
+
+    #[test]
+    fn relay_names_without_a_profile_and_twice_named_profiles_are_warned() {
+        let config = Config::from_toml(
+            "[[profiles]]\nname = \"a\"\nagent = \"claude\"\n\
+             [[profiles]]\nname = \"a\"\nagent = \"codex\"\n\
+             [relay]\norder = [\"a\", \"ghost\"]\n",
+        )
+        .unwrap();
+        let warnings = config.warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("«a»"));
+        assert!(warnings[1].contains("«ghost»"));
+        assert!(Config::default().warnings().is_empty());
+    }
+
+    #[test]
+    fn tilde_paths_resolve_against_the_user_home() {
+        let config = Config::from_toml(
+            "[harness]\npreamble = \"~/p.md\"\n\
+             [[profiles]]\nname = \"c2\"\nagent = \"claude\"\nhome = \"~/.claude-2\"\n\
+             [[profiles]]\nname = \"x\"\nagent = \"codex\"\nhome = \"/abs/x\"\n",
+        )
+        .unwrap()
+        .resolved(Path::new("/home/u"));
+        assert_eq!(config.harness.preamble, Some(PathBuf::from("/home/u/p.md")));
+        assert_eq!(
+            config.profiles[0].home,
+            Some(PathBuf::from("/home/u/.claude-2"))
+        );
+        assert_eq!(config.profiles[1].home, Some(PathBuf::from("/abs/x")));
     }
 
     #[test]

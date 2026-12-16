@@ -39,10 +39,13 @@ impl std::fmt::Display for Target {
     }
 }
 
-/// The config at `path`; defaults when the file does not exist.
-pub fn load_config(path: &Path) -> Result<Config, String> {
+/// The config at `path`, with `~` meaning `user_home`; defaults when the
+/// file does not exist.
+pub fn load_config(path: &Path, user_home: &Path) -> Result<Config, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Config::from_toml(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(text) => Config::from_toml(&text)
+            .map(|config| config.resolved(user_home))
+            .map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -96,7 +99,7 @@ mod tests {
     fn a_missing_config_is_the_default() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            load_config(&dir.path().join("nope.toml")).unwrap(),
+            load_config(&dir.path().join("nope.toml"), dir.path()).unwrap(),
             Config::default()
         );
     }
@@ -106,7 +109,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.toml");
         fs::write(&file, "agent = [").unwrap();
-        let err = load_config(&file).unwrap_err();
+        let err = load_config(&file, dir.path()).unwrap_err();
         assert!(err.contains("config.toml"), "{err}");
     }
 

@@ -11,7 +11,7 @@ use acp::driver::{Driver, Event, Launched, PERMISSION_METHOD, Requests, permissi
 use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Config, Profile};
 use harness::launch::{Dirs, Remote, Request, prepare};
-use harness::{home, skills};
+use harness::skills;
 use serde_json::Value;
 
 pub enum Command {
@@ -71,7 +71,7 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         .harness
         .preamble
         .as_ref()
-        .and_then(|path| std::fs::read_to_string(home::expand(path, &dirs.user_home)).ok())
+        .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_default();
     let Config {
         agent: agent_config,

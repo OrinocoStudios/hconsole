@@ -185,11 +185,14 @@ impl App {
     fn new() -> (Self, Task<Message>) {
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
         let mut feed = Feed::default();
-        let config =
-            load_config(&home.join(".config/orinoco-term/config.toml")).unwrap_or_else(|e| {
+        let config = load_config(&home.join(".config/orinoco-term/config.toml"), &home)
+            .unwrap_or_else(|e| {
                 feed.notice(format!("config: {e}"));
                 Config::default()
             });
+        for warning in config.warnings() {
+            feed.notice(format!("config: {warning}"));
+        }
         let hooks = shell::install(&home.join(STATE))
             .map_err(|e| feed.notice(format!("bloques sin marcas de zsh: {e}")))
             .ok();

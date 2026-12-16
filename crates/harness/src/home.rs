@@ -9,14 +9,6 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `path` with a leading `~` meaning the user's home.
-pub fn expand(path: &Path, user_home: &Path) -> PathBuf {
-    match path.strip_prefix("~") {
-        Ok(rest) => user_home.join(rest),
-        Err(_) => path.to_path_buf(),
-    }
-}
-
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))

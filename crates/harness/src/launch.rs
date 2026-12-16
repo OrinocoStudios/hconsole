@@ -173,11 +173,11 @@ pub fn installed_adapters() -> Option<PathBuf> {
     beside.into_iter().chain([repo]).find(|dir| dir.is_dir())
 }
 
-/// The profile's account dir: its `home`, with `~` for the user's home, or
-/// the agent's usual dir (`~/.claude`, `~/.codex`, `~/.grok`).
+/// The profile's account dir: its `home` (resolved when the config was
+/// loaded), or the agent's usual dir (`~/.claude`, `~/.codex`, `~/.grok`).
 fn account_dir(profile: &Profile, dirs: &Dirs) -> PathBuf {
     match &profile.home {
-        Some(home) => crate::home::expand(home, &dirs.user_home),
+        Some(home) => home.clone(),
         None => dirs.user_home.join(format!(".{}", profile.agent.name())),
     }
 }
@@ -249,6 +249,7 @@ fn remote_server(remote: &Remote, skills: &[&Skill]) -> Value {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use super::*;
 
@@ -423,9 +424,9 @@ mod tests {
         assert_eq!(s.session_new["mcpServers"][0]["name"], "remote");
     }
 
-    fn profile(agent: Agent, home: &str) -> Profile {
+    fn profile(agent: Agent, home: &Path) -> Profile {
         Profile {
-            home: Some(PathBuf::from(home)),
+            home: Some(home.to_path_buf()),
             ..Profile::of(agent)
         }
     }
@@ -449,7 +450,7 @@ mod tests {
         fs::create_dir_all(f.dirs.user_home.join(".claude-2")).unwrap();
 
         let s = prepare(
-            &profile(Agent::Claude, "~/.claude-2"),
+            &profile(Agent::Claude, &f.dirs.user_home.join(".claude-2")),
             &f.dirs,
             &request(&f, &[], false),
         )
@@ -467,7 +468,7 @@ mod tests {
     fn claude_account_without_its_dir_says_how_to_log_in() {
         let f = fixture();
         let err = prepare(
-            &profile(Agent::Claude, "~/.claude-2"),
+            &profile(Agent::Claude, &f.dirs.user_home.join(".claude-2")),
             &f.dirs,
             &request(&f, &[], false),
         )
@@ -483,7 +484,7 @@ mod tests {
         fs::write(account.join("auth.json"), "{}").unwrap();
 
         let second = prepare(
-            &profile(Agent::Codex, "~/.codex-2"),
+            &profile(Agent::Codex, &f.dirs.user_home.join(".codex-2")),
             &f.dirs,
             &request(&f, &[], false),
         )

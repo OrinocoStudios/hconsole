@@ -2,6 +2,7 @@
 //! its tool calls and notices about relays, built from driver events.
 
 use acp::driver::Event;
+use harness::relay::Why;
 use iced::widget::markdown;
 use serde_json::Value;
 
@@ -67,7 +68,11 @@ impl Feed {
     pub fn apply(&mut self, event: &Event) {
         match event {
             Event::Update(message) => self.update(&message["params"]["update"]),
-            Event::Relay { from, to } => self.notice(format!("{from} → {to}")),
+            Event::Relay { from, to, why } => self.notice(match why {
+                Why::OutOfQuota => format!("{from} sin cuota → {to}"),
+                Why::NoLogin => format!("{from} sin login → {to}"),
+                Why::Asked => format!("{from} → {to}"),
+            }),
             Event::Skipped { profile, reason } => {
                 self.notice(format!("{profile} skipped: {reason}"))
             }
@@ -219,6 +224,12 @@ mod tests {
         feed.apply(&Event::Relay {
             from: "claude".into(),
             to: "codex".into(),
+            why: Why::OutOfQuota,
+        });
+        feed.apply(&Event::Relay {
+            from: "codex".into(),
+            to: "claude".into(),
+            why: Why::Asked,
         });
         feed.apply(&Event::Skipped {
             profile: "grok".into(),
@@ -227,7 +238,8 @@ mod tests {
         assert_eq!(
             feed.entries,
             [
-                Entry::Notice("claude → codex".into()),
+                Entry::Notice("claude sin cuota → codex".into()),
+                Entry::Notice("codex → claude".into()),
                 Entry::Notice("grok skipped: no login".into()),
             ]
         );

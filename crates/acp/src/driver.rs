@@ -1,6 +1,6 @@
 //! A session that outlives its agent: prompts go to the active profile,
-//! and when it reports it is out of quota the driver hands the session to
-//! the next profile in the user's order.
+//! and when it reports it is out of quota or logged out the driver hands
+//! the session to the next profile in the user's order.
 
 use std::collections::HashSet;
 use std::io;
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use config::{Agent, Profile};
 use harness::handoff::Transcript;
 use harness::launch::LaunchSpec;
-use harness::relay;
+use harness::relay::{self, Why};
 use serde_json::{Value, json};
 
 use crate::rpc::{Connection, Handler, RpcError};
@@ -22,8 +22,8 @@ use crate::rpc::{Connection, Handler, RpcError};
 pub enum Event {
     /// A `session/update` from the active agent.
     Update(Value),
-    /// The session moved to another profile.
-    Relay { from: String, to: String },
+    /// The session moved to another profile, and why.
+    Relay { from: String, to: String, why: Why },
     /// A profile could not take the session over.
     Skipped { profile: String, reason: String },
 }
@@ -32,7 +32,7 @@ pub enum Event {
 pub enum DriveError {
     Rpc(RpcError),
     Io(io::Error),
-    /// Every profile is out of quota or would not start.
+    /// Every profile is out of quota, logged out, or would not start.
     Exhausted,
     /// No profile has that name.
     UnknownProfile(String),
@@ -83,7 +83,7 @@ pub struct Driver<L> {
     live: Live,
     /// Set after a switch that could not resume: the next prompt carries
     /// the handoff from this profile.
-    handoff_from: Option<String>,
+    handoff_from: Option<(String, Why)>,
 }
 
 /// The agent the session is on.
@@ -105,7 +105,7 @@ impl<L: Launcher> Driver<L> {
     ) -> Result<Self, DriveError> {
         let recorder = Arc::new(Recorder {
             transcript: Mutex::default(),
-            out_of_quota: AtomicBool::new(false),
+            stopped: Mutex::default(),
             first_chunk: AtomicBool::new(true),
             muted: AtomicBool::new(false),
             events,
@@ -144,9 +144,9 @@ impl<L: Launcher> Driver<L> {
         }
         let from = self.active().to_owned();
         let (live, resumed) = self.open(&profile)?;
-        self.take_over(live);
+        self.take_over(live, Why::Asked);
         if !resumed {
-            self.handoff_from = Some(from);
+            self.handoff_from = Some((from, Why::Asked));
         }
         Ok(())
     }
@@ -157,47 +157,55 @@ impl<L: Launcher> Driver<L> {
     }
 
     /// Sends the user's text and returns the prompt result, moving to the
-    /// next profile as often as quota runs out.
+    /// next profile as often as one runs out of quota or loses its login.
     pub fn prompt(&mut self, text: &str) -> Result<Value, DriveError> {
         self.recorder.transcript.lock().unwrap().user(text);
         let mut message = match self.handoff_from.take() {
-            Some(from) => self.handoff(&from),
+            Some((from, why)) => self.handoff(&from, why),
             None => text.to_owned(),
         };
-        // The last profile that ran out, which the handoff names; set from
-        // the first relay on.
-        let mut ran_out: Option<String> = None;
+        // The last profile that left and why, which the handoff names; set
+        // from the first relay on.
+        let mut left: Option<(String, Why)> = None;
         loop {
-            self.recorder.out_of_quota.store(false, Ordering::SeqCst);
+            *self.recorder.stopped.lock().unwrap() = None;
             self.recorder.first_chunk.store(true, Ordering::SeqCst);
             let result = self.live.connection.request(
                 "session/prompt",
                 json!({"sessionId": self.live.session_id, "prompt": [{"type": "text", "text": message}]}),
             );
-            let out_of_quota = self.recorder.out_of_quota.load(Ordering::SeqCst)
-                || matches!(&result, Err(e) if relay::is_quota_signal(&e.raw));
+            let stopped = self.recorder.stopped.lock().unwrap().take().or_else(|| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| relay::stop_signal(&e.raw))
+            });
             let active = self.active().to_owned();
-            match (result, &ran_out) {
-                (Ok(result), _) if !out_of_quota => return Ok(result),
-                _ if out_of_quota => ran_out = Some(active.clone()),
-                (Err(e), None) => return Err(DriveError::Rpc(e)),
+            match (result, stopped, &left) {
+                (Ok(result), None, _) => return Ok(result),
+                (Err(e), None, None) => return Err(DriveError::Rpc(e)),
                 // A profile just taken over that fails at once (often no
-                // login) is skipped like one that would not start.
-                (Err(e), Some(_)) => self.recorder.emit(Event::Skipped {
+                // login) is skipped like one that would not start: the work
+                // still comes from the one before.
+                (Err(e), None, Some(_)) => self.recorder.emit(Event::Skipped {
                     profile: active.clone(),
                     reason: e.message,
                 }),
-                (Ok(_), _) => unreachable!("an Ok result without a quota signal returned above"),
+                (_, Some(Why::NoLogin), Some(_)) => self.recorder.emit(Event::Skipped {
+                    profile: active.clone(),
+                    reason: "no login".into(),
+                }),
+                (_, Some(why), _) => left = Some((active.clone(), why)),
             }
             self.exhausted.insert(active);
-            let from = ran_out.clone().expect("set on the first relay");
+            let from = left.clone().expect("set on the first relay");
             message = self.hand_over(text, &from)?;
         }
     }
 
     /// Moves the session to the next profile that comes up, and returns
-    /// what to prompt it with; `ran_out` is the profile the work comes from.
-    fn hand_over(&mut self, text: &str, ran_out: &str) -> Result<String, DriveError> {
+    /// what to prompt it with; `left` is the profile the work comes from.
+    fn hand_over(&mut self, text: &str, left: &(String, Why)) -> Result<String, DriveError> {
         loop {
             let next = relay::next_profile(&self.order, self.active(), &self.exhausted)
                 .ok_or(DriveError::Exhausted)?;
@@ -209,11 +217,11 @@ impl<L: Launcher> Driver<L> {
             if let Some((live, resumed)) =
                 skip_on_error(opened, &profile, &self.recorder, &mut self.exhausted)
             {
-                self.take_over(live);
+                self.take_over(live, left.1);
                 return Ok(if resumed {
                     text.to_owned()
                 } else {
-                    self.handoff(ran_out)
+                    self.handoff(&left.0, left.1)
                 });
             }
         }
@@ -231,15 +239,15 @@ impl<L: Launcher> Driver<L> {
         )
     }
 
-    fn take_over(&mut self, live: Live) {
+    fn take_over(&mut self, live: Live, why: Why) {
         let to = live.profile.name.clone();
         let from = std::mem::replace(&mut self.live, live).profile.name;
-        self.recorder.emit(Event::Relay { from, to });
+        self.recorder.emit(Event::Relay { from, to, why });
     }
 
     /// The prompt that lets a new agent pick the work up from `from`.
-    fn handoff(&self, from: &str) -> String {
-        let handoff = self.recorder.transcript.lock().unwrap().handoff(from);
+    fn handoff(&self, from: &str, why: Why) -> String {
+        let handoff = self.recorder.transcript.lock().unwrap().handoff(from, why);
         format!("{handoff}\n\nReply to the user's last request.")
     }
 
@@ -336,12 +344,13 @@ fn merge(params: &mut Value, extra: &Value) {
 }
 
 /// Watches what the active agent sends: keeps the transcript, notices a
-/// usage limit, and passes the rest on to the user.
+/// usage limit or a lost login, and passes the rest on to the user.
 struct Recorder {
     transcript: Mutex<Transcript>,
-    out_of_quota: AtomicBool,
+    /// Why the agent stopped this turn, when it said so in an update.
+    stopped: Mutex<Option<Why>>,
     /// Whether the next agent text opens its turn: only an opening can be
-    /// a usage-limit message, as chunks split text anywhere.
+    /// a usage-limit or login message, as chunks split text anywhere.
     first_chunk: AtomicBool,
     muted: AtomicBool,
     events: Sender<Event>,
@@ -362,8 +371,11 @@ impl Handler for Recorder {
         let update = &message["params"]["update"];
         let chunk = update["sessionUpdate"] == "agent_message_chunk";
         let opening = chunk && self.first_chunk.swap(false, Ordering::SeqCst);
-        if (opening || !chunk) && relay::is_quota_signal(&message) {
-            self.out_of_quota.store(true, Ordering::SeqCst);
+        if let Some(why) = (opening || !chunk)
+            .then(|| relay::stop_signal(&message))
+            .flatten()
+        {
+            *self.stopped.lock().unwrap() = Some(why);
             return;
         }
         let mut transcript = self.transcript.lock().unwrap();
@@ -406,7 +418,9 @@ impl std::fmt::Display for DriveError {
         match self {
             Self::Rpc(e) => write!(f, "{} ({})", e.message, e.code),
             Self::Io(e) => e.fmt(f),
-            Self::Exhausted => f.write_str("every profile is out of quota or would not start"),
+            Self::Exhausted => {
+                f.write_str("every profile is out of quota, logged out, or would not start")
+            }
             Self::UnknownProfile(name) => write!(f, "no profile is called {name}"),
         }
     }

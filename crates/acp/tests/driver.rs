@@ -11,6 +11,7 @@ use acp::driver::{DriveError, Driver, Event, Launched, Launcher};
 use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Profile};
 use harness::launch::LaunchSpec;
+use harness::relay::Why;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -24,6 +25,8 @@ enum Turn {
     NoLogin,
     /// A normal reply whose second chunk happens to open like a limit.
     LimitWordsMidReply,
+    /// An internal error: neither quota nor login.
+    Broken,
 }
 
 #[derive(Clone, Default)]
@@ -131,6 +134,7 @@ fn answer(
                 Ok(end_turn)
             }
             Turn::NoLogin => Err(json!({"code": -32000, "message": "Authentication required"})),
+            Turn::Broken => Err(json!({"code": -32603, "message": "Internal error"})),
         },
         _ => Err(json!({"code": -32601, "message": "unknown"})),
     }
@@ -257,10 +261,12 @@ fn a_usage_limit_hands_the_session_to_the_next_agent() {
     assert!(handoff.starts_with("## Handoff"), "{handoff}");
     assert_eq!(handoff.matches("fix the login bug").count(), 1, "{handoff}");
     assert!(!handoff.contains("hit your limit"), "{handoff}");
+    assert!(handoff.contains("ran out of quota"), "{handoff}");
     let seen = events(&run);
     assert!(seen.contains(&Event::Relay {
         from: "a".into(),
-        to: "b".into()
+        to: "b".into(),
+        why: Why::OutOfQuota,
     }));
     assert!(seen.contains(&Event::Update(chunk("reply from b"))));
 }
@@ -357,9 +363,29 @@ fn when_every_profile_is_out_the_error_says_so() {
 }
 
 #[test]
-fn other_errors_are_returned_without_a_relay() {
+fn a_lost_login_hands_over_and_says_why() {
     let mut run = start(&[
         ("a", Agent::Claude, quota_then(Turn::NoLogin)),
+        ("b", Agent::Codex, Script::default()),
+    ])
+    .unwrap();
+    run.driver.prompt("fix the login bug").unwrap();
+
+    assert_eq!(run.driver.active(), "b");
+    let handoff = &prompts(&run, "b")[0];
+    assert!(handoff.contains("lost its login"), "{handoff}");
+    assert!(!handoff.contains("quota"), "{handoff}");
+    assert!(events(&run).contains(&Event::Relay {
+        from: "a".into(),
+        to: "b".into(),
+        why: Why::NoLogin,
+    }));
+}
+
+#[test]
+fn other_errors_are_returned_without_a_relay() {
+    let mut run = start(&[
+        ("a", Agent::Claude, quota_then(Turn::Broken)),
         ("b", Agent::Codex, Script::default()),
     ])
     .unwrap();
@@ -381,6 +407,8 @@ fn switching_by_hand_carries_the_conversation_over() {
     assert_eq!(run.driver.active(), "b");
     let first = &prompts(&run, "b")[0];
     assert!(first.starts_with("## Handoff"), "{first}");
+    assert!(first.contains("at the user's request"), "{first}");
+    assert!(!first.contains("quota"), "{first}");
     assert!(
         first.contains("remember the word kiwi") && first.contains("which word?"),
         "{first}"

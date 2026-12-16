@@ -1,12 +1,13 @@
 //! The harness's own record of a session, agent-neutral, and the handoff text
-//! that lets another agent pick the work up when the active one runs out of
-//! quota: the last turns as they were, earlier requests in brief, and the
+//! that lets another agent pick the work up when the active one leaves (out
+//! of quota, logged out, or the user's choice): the last turns as they were, earlier requests in brief, and the
 //! files touched. The files themselves stay in the workspace.
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
+use crate::relay::Why;
 use crate::text::cap;
 
 /// Turns kept word for word in a handoff; earlier ones are summarised.
@@ -53,10 +54,11 @@ impl Transcript {
     }
 
     /// Text for the first prompt of the agent taking over from `from`.
-    pub fn handoff(&self, from: &str) -> String {
+    pub fn handoff(&self, from: &str, why: Why) -> String {
         let mut text = format!(
-            "## Handoff\nYou are taking over this session from {from}, which ran out of quota. \
-             Carry on with the work; the workspace is as it was left."
+            "## Handoff\nYou are taking over this session from {from}{}. \
+             Carry on with the work; the workspace is as it was left.",
+            why.handoff_words()
         );
         let (earlier, recent) = self
             .turns
@@ -103,7 +105,7 @@ mod tests {
         t.touch(Path::new("src/a.rs"));
         t.touch(Path::new("src/a.rs"));
 
-        let text = t.handoff("claude");
+        let text = t.handoff("claude", Why::OutOfQuota);
         assert!(text.starts_with("## Handoff"));
         assert!(text.contains("claude"));
         assert!(text.contains("User: Fix the login bug"));
@@ -120,7 +122,7 @@ mod tests {
             t.user(&format!("request {i}"));
             t.agent_chunk(&format!("reply {i}"));
         }
-        let text = t.handoff("codex");
+        let text = t.handoff("codex", Why::OutOfQuota);
         assert!(text.contains("- request 0"));
         assert!(!text.contains("reply 0"));
         assert!(text.contains("User: request 7"));
@@ -135,7 +137,7 @@ mod tests {
             t.user(&format!("request {i} {}", "y".repeat(500)));
             t.agent_chunk("ok");
         }
-        let text = t.handoff("claude");
+        let text = t.handoff("claude", Why::OutOfQuota);
         assert!(!text.contains("- request 0 "));
         assert!(text.contains("- request 96 "));
         assert!(text.chars().count() < 12_000, "{}", text.chars().count());
@@ -159,7 +161,7 @@ mod tests {
     fn caps_long_turns() {
         let mut t = Transcript::default();
         t.user(&"x".repeat(MAX_TURN * 2));
-        let text = t.handoff("grok");
+        let text = t.handoff("grok", Why::OutOfQuota);
         assert!(text.contains(&format!("{}…", "x".repeat(MAX_TURN))));
         assert!(!text.contains(&"x".repeat(MAX_TURN + 1)));
     }

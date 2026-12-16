@@ -1,7 +1,8 @@
 //! Drives a real session from the command line, to try the client and the
 //! relay against the installed CLIs.
 //! Usage: cargo run -p acp --example chat -- <cwd> <state dir> <profiles> <step>...
-//!   profiles: comma-separated agent names in relay order (claude,codex,grok)
+//!   profiles: comma-separated agent names in relay order (claude,codex,grok);
+//!   `agent@dir` uses the account in `dir`
 //!   step: a prompt, or `/switch <profile>`
 //! Adapters come from the repo's `adapters/` (or PATH). Permission requests
 //! are refused unless `ALLOW_TOOLS=1`.
@@ -29,9 +30,15 @@ fn main() {
     let cwd = PathBuf::from(cwd);
     let profiles: Vec<Profile> = names
         .split(',')
-        .map(|name| {
+        .map(|entry| {
+            let (name, home) = entry.split_once('@').unzip();
+            let name = name.unwrap_or(entry);
             let agent = Agent::ALL.into_iter().find(|a| a.name() == name);
-            Profile::of(agent.unwrap_or_else(|| panic!("unknown agent {name}")))
+            Profile {
+                name: entry.into(),
+                home: home.map(PathBuf::from),
+                ..Profile::of(agent.unwrap_or_else(|| panic!("unknown agent {name}")))
+            }
         })
         .collect();
     let dirs = Dirs {

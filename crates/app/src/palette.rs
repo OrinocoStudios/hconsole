@@ -20,7 +20,7 @@ pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
             Action::ToggleMode,
         ),
         item(
-            "Mostrar u ocultar tarjetas del agente".into(),
+            "Mostrar u ocultar al agente en el flujo".into(),
             Action::ToggleAgent,
         ),
         item("Mostrar u ocultar la terminal".into(), Action::ShowTerminal),

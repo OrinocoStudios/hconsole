@@ -11,6 +11,7 @@ use app::agent::{self, Ask, Command, Note, Reply, Settings};
 use app::attach::{self, Attached};
 use app::editor::{self, Mode, Submit};
 use app::feed::{Entry, Feed};
+use app::flow::{self, Segment};
 use app::guard::guard;
 use app::palette::{self, Item};
 use app::setup::{Target, host_session_vars, load_config, tab_command};
@@ -69,8 +70,9 @@ fn main() -> iced::Result {
 struct Tab {
     target: Target,
     term: iced_term::Terminal,
-    /// Commands the shell finished, oldest first.
-    blocks: Vec<Block>,
+    /// Commands the shell finished, oldest first, each with how many feed
+    /// entries came before it: that places it in the flow.
+    blocks: Vec<(usize, Block)>,
     /// Blocks finished so far, dropped ones included: redraws the cards
     /// only when it changes.
     finished: u64,
@@ -103,7 +105,7 @@ impl Tab {
     /// The sequence number of each kept block, oldest first.
     fn numbered(&self) -> impl Iterator<Item = (u64, &Block)> {
         let first = self.finished - self.blocks.len() as u64;
-        (first..).zip(&self.blocks)
+        (first..).zip(self.blocks.iter().map(|(_, block)| block))
     }
 
     fn block(&self, seq: u64) -> Option<&Block> {
@@ -284,11 +286,13 @@ impl App {
                 if let iced_term::BackendCommand::Resize(Some(size), _) = &cmd {
                     self.term_size = Some(*size);
                 }
+                let after = self.feed.entries.len();
                 let tab = &mut self.tabs[at];
                 let action = tab.term.handle(iced_term::Command::ProxyToBackend(cmd));
                 let state = tab.term.take_shell_state();
                 tab.finished += state.blocks.len() as u64;
-                tab.blocks.extend(state.blocks);
+                tab.blocks
+                    .extend(state.blocks.into_iter().map(|block| (after, block)));
                 let excess = tab.blocks.len().saturating_sub(MAX_BLOCKS);
                 tab.blocks.drain(..excess);
                 tab.cwd = state.cwd.or(tab.cwd.take());
@@ -640,17 +644,12 @@ impl App {
         let current = self.tabs.get(self.current);
         // At the prompt the editor is the input: the live terminal hides.
         let at_prompt = current.is_some_and(Tab::hides_terminal);
-        let tab = current.filter(|t| !t.blocks.is_empty());
-        if let Some(tab) = tab {
-            // Rebuilt only when a block finishes, not on every terminal tick.
-            let cards = lazy((tab.term.id, tab.finished), |_| {
-                column(tab.numbered().map(|(seq, block)| block_card(seq, block)))
-                    .spacing(8)
-                    .padding([4, 2])
-            });
+        let flow = self.flow(current);
+        let has_flow = flow.is_some();
+        if let Some(flow) = flow {
             body = body.push(
                 mouse_area(
-                    container(scrollable(cards).anchor_bottom().height(Length::Fill))
+                    container(scrollable(flow).anchor_bottom().height(Length::Fill))
                         .padding([6, 10])
                         .height(Length::FillPortion(3)),
                 )
@@ -661,19 +660,19 @@ impl App {
         // The live terminal: the command running now, or a shell without
         // marks (ssh, bash) as a plain terminal.
         if !at_prompt {
-            let share = if tab.is_none() { 3 } else { 2 };
+            let share = if has_flow { 2 } else { 3 };
             body = body.push(
                 container(term)
                     .padding([6, 10])
                     .width(Length::Fill)
                     .height(Length::FillPortion(share)),
             );
-        } else if tab.is_none() {
+        } else if !has_flow {
             body = body.push(space::vertical());
         }
-        // A pending permission request shows even if the user hid the cards.
-        if self.show_agent || !self.asking.is_empty() {
-            body = body.push(self.agent());
+        // Pinned above the editor, whatever the flow shows.
+        if let Some(ask) = self.ask_view() {
+            body = body.push(ask);
         }
         // Always a stack, so opening the palette keeps the body's widget state.
         let mut layers = stack![body.push(self.editor())];
@@ -758,7 +757,73 @@ impl App {
             .into()
     }
 
-    fn agent(&self) -> Element<'_, Message> {
+    /// The tab's blocks and the agent's entries, in the order they came;
+    /// `None` when there is nothing to show yet.
+    fn flow<'a>(&'a self, tab: Option<&'a Tab>) -> Option<Element<'a, Message>> {
+        let entries = if self.show_agent {
+            self.feed.entries.as_slice()
+        } else {
+            &[]
+        };
+        let blocks = tab.map_or(&[][..], |t| t.blocks.as_slice());
+        let anchors: Vec<usize> = blocks.iter().map(|(after, _)| *after).collect();
+        let segments = flow::interleave(&anchors, entries.len());
+        if segments.is_empty() {
+            return None;
+        }
+        let first = tab.map_or(0, |t| t.finished - blocks.len() as u64);
+        let id = tab.map(|t| t.term.id);
+        let items = segments.into_iter().map(|segment| match segment {
+            // Built once per run of blocks, not on every streamed chunk.
+            Segment::Blocks(range) => {
+                let seqs = first + range.start as u64..first + range.end as u64;
+                let run = &blocks[range];
+                lazy((id, seqs.clone()), move |_| {
+                    column(
+                        seqs.clone()
+                            .zip(run)
+                            .map(|(seq, (_, b))| block_card(seq, b)),
+                    )
+                    .spacing(8)
+                })
+                .into()
+            }
+            Segment::Entry(at) => card(&entries[at]),
+        });
+        // A lazy hints Shrink: a column of only block runs needs its width set.
+        Some(
+            column(items)
+                .spacing(8)
+                .padding([4, 2])
+                .width(Length::Fill)
+                .into(),
+        )
+    }
+
+    /// The agent's pending permission request, if any.
+    fn ask_view(&self) -> Option<Element<'_, Message>> {
+        let (ask, _) = self.asking.front()?;
+        let mut options = row![].spacing(6);
+        for (id, label) in &ask.options {
+            options = options.push(
+                button(text(label).size(12))
+                    .padding([4, 12])
+                    .on_press(Message::Answer(Some(id.clone()))),
+            );
+        }
+        Some(
+            container(
+                column![text(format!("¿Permitir {}?", ask.title)).size(13), options].spacing(8),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(style::card(style::WARN))
+            .into(),
+        )
+    }
+
+    /// Who the agent is and where it runs, with a way to start afresh.
+    fn session_chip(&self) -> Element<'_, Message> {
         let (who, color) = match &self.session {
             Some(s) => (
                 format!(
@@ -773,52 +838,18 @@ impl App {
                 style::MUTED,
             ),
         };
-        let header = row![
-            container(text(who).size(12))
-                .padding([2, 8])
+        row![
+            container(text(who).size(11))
+                .padding([1, 8])
                 .style(style::chip(color)),
-            space::horizontal(),
-            button(text("nueva sesión").size(12))
+            button(text("nueva sesión").size(11))
+                .padding([1, 6])
                 .style(style::ghost(style::MUTED))
                 .on_press(Message::Run(Action::NewSession)),
-            button(text("ocultar ⌘J").size(12))
-                .style(style::ghost(style::MUTED))
-                .on_press(Message::Run(Action::ToggleAgent)),
         ]
         .spacing(6)
-        .align_y(iced::Alignment::Center);
-        let cards = column(self.feed.entries.iter().map(card))
-            .spacing(8)
-            .padding([4, 2]);
-        let mut area = column![
-            header,
-            scrollable(cards).anchor_bottom().height(Length::Fill)
-        ]
-        .spacing(8);
-        if let Some((ask, _)) = self.asking.front() {
-            let mut options = row![].spacing(6);
-            for (id, label) in &ask.options {
-                options = options.push(
-                    button(text(label).size(12))
-                        .padding([4, 12])
-                        .on_press(Message::Answer(Some(id.clone()))),
-                );
-            }
-            area = area.push(
-                container(
-                    column![text(format!("¿Permitir {}?", ask.title)).size(13), options].spacing(8),
-                )
-                .padding(12)
-                .width(Length::Fill)
-                .style(style::card(style::WARN)),
-            );
-        }
-        container(area)
-            .padding([8, 10])
-            .width(Length::Fill)
-            .height(Length::FillPortion(2))
-            .style(style::bar)
-            .into()
+        .align_y(iced::Alignment::Center)
+        .into()
     }
 
     fn editor(&self) -> Element<'_, Message> {
@@ -869,11 +900,14 @@ impl App {
             .push(status)
             .spacing(8)
             .align_y(iced::Alignment::Center);
-        let keys = text(
-            "⌘I terminal/agente   ⌘P acciones   ⌘T pestaña   ⌘1-9 ir   ⌘J tarjetas   ⌘W cerrar",
-        )
-        .size(11)
-        .color(style::MUTED);
+        let keys = row![
+            text("⌘I terminal/agente   ⌘P acciones   ⌘T pestaña   ⌘1-9 ir   ⌘J agente   ⌘W cerrar")
+                .size(11)
+                .color(style::MUTED),
+            space::horizontal(),
+            self.session_chip(),
+        ]
+        .align_y(iced::Alignment::Center);
         column![
             container(line)
                 .padding([4, 8])

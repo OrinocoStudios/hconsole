@@ -11,7 +11,7 @@ pub enum Action {
     /// Move the agent session to this profile.
     Profile(String),
     NewSession,
-    /// Show or hide the agent's cards.
+    /// Show or hide the agent's entries in the flow.
     ToggleAgent,
     /// The editor goes from terminal to agent and back.
     ToggleMode,

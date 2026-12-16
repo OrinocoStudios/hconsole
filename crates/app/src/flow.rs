@@ -13,15 +13,19 @@ pub enum Segment {
     Entry(usize),
 }
 
-/// The flow for blocks finished after `anchors[i]` entries (ascending) and
+/// The flow for blocks finished after so many entries each (ascending) and
 /// a feed of `entries` entries.
-pub fn interleave(anchors: &[usize], entries: usize) -> Vec<Segment> {
+pub fn interleave(anchors: impl IntoIterator<Item = usize>, entries: usize) -> Vec<Segment> {
+    let mut anchors = anchors.into_iter().peekable();
     let mut flow = Vec::new();
     let mut next = 0;
     for entry in 0..=entries {
         // The blocks that finished before this entry came (or any time, last).
         let start = next;
-        while next < anchors.len() && (anchors[next] <= entry || entry == entries) {
+        while anchors
+            .next_if(|&at| at <= entry || entry == entries)
+            .is_some()
+        {
             next += 1;
         }
         if next > start {
@@ -41,30 +45,30 @@ mod tests {
 
     #[test]
     fn only_blocks_make_one_run() {
-        assert_eq!(interleave(&[0, 0, 0], 0), vec![Blocks(0..3)]);
+        assert_eq!(interleave([0, 0, 0], 0), vec![Blocks(0..3)]);
     }
 
     #[test]
     fn only_entries_come_in_order() {
-        assert_eq!(interleave(&[], 2), vec![Entry(0), Entry(1)]);
+        assert_eq!(interleave([], 2), vec![Entry(0), Entry(1)]);
     }
 
     #[test]
     fn nothing_makes_no_flow() {
-        assert_eq!(interleave(&[], 0), vec![]);
+        assert_eq!(interleave([], 0), vec![]);
     }
 
     #[test]
     fn blocks_sit_after_the_entries_they_followed() {
         // Two commands, a question and its reply, one more command.
         assert_eq!(
-            interleave(&[0, 0, 2], 3),
+            interleave([0, 0, 2], 3),
             vec![Blocks(0..2), Entry(0), Entry(1), Blocks(2..3), Entry(2)]
         );
     }
 
     #[test]
     fn a_block_past_the_feed_goes_last() {
-        assert_eq!(interleave(&[5], 1), vec![Entry(0), Blocks(0..1)]);
+        assert_eq!(interleave([5], 1), vec![Entry(0), Blocks(0..1)]);
     }
 }

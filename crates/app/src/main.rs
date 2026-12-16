@@ -646,12 +646,14 @@ impl App {
         let at_prompt = current.is_some_and(Tab::hides_terminal);
         let flow = self.flow(current);
         let has_flow = flow.is_some();
+        // A tab without blocks (ssh, bash) works in the terminal itself.
+        let plain = current.is_none_or(|t| t.blocks.is_empty());
         if let Some(flow) = flow {
             body = body.push(
                 mouse_area(
                     container(scrollable(flow).anchor_bottom().height(Length::Fill))
                         .padding([6, 10])
-                        .height(Length::FillPortion(3)),
+                        .height(Length::FillPortion(if plain { 2 } else { 3 })),
                 )
                 .on_press(Message::Focus)
                 .interaction(iced::mouse::Interaction::Idle),
@@ -660,7 +662,7 @@ impl App {
         // The live terminal: the command running now, or a shell without
         // marks (ssh, bash) as a plain terminal.
         if !at_prompt {
-            let share = if has_flow { 2 } else { 3 };
+            let share = if has_flow && !plain { 2 } else { 3 };
             body = body.push(
                 container(term)
                     .padding([6, 10])
@@ -766,8 +768,7 @@ impl App {
             &[]
         };
         let blocks = tab.map_or(&[][..], |t| t.blocks.as_slice());
-        let anchors: Vec<usize> = blocks.iter().map(|(after, _)| *after).collect();
-        let segments = flow::interleave(&anchors, entries.len());
+        let segments = flow::interleave(blocks.iter().map(|(after, _)| *after), entries.len());
         if segments.is_empty() {
             return None;
         }

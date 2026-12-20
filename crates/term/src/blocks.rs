@@ -8,6 +8,7 @@
 
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
@@ -193,13 +194,19 @@ pub struct Run {
 }
 
 /// One finished command and what it printed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Block {
     pub command: String,
     pub exit: Option<i32>,
     pub lines: Vec<Vec<Run>>,
     /// Lines dropped from the start of a long output.
     pub omitted: usize,
+    /// The directory the command started in, as our prompt mark confirmed it.
+    pub cwd: Option<String>,
+    /// From the command's start to its end; none for output outside commands.
+    pub took: Option<Duration>,
+    /// The git branch the command ran on: the app knows it, not the shell.
+    pub branch: Option<String>,
 }
 
 impl Block {
@@ -249,6 +256,8 @@ pub struct Recorder {
     /// The last directory reported; only our own prompt mark confirms it,
     /// so a nested or remote shell's OSC 7 is dropped.
     cwd: Option<String>,
+    /// The directory the last prompt confirmed: where the next command runs.
+    here: Option<String>,
 }
 
 impl Default for Recorder {
@@ -261,12 +270,18 @@ impl Recorder {
     pub fn with_token(token: Vec<u8>) -> Self {
         Self {
             scanner: Scanner::with_token(token),
-            open: Some(Running::new(None)),
+            open: Some(Running::new(None, None, Instant::now())),
             cwd: None,
+            here: None,
         }
     }
 
     pub fn feed(&mut self, chunk: &[u8]) -> Recorded {
+        self.feed_at(chunk, Instant::now())
+    }
+
+    /// [`Self::feed`] with the chunk arriving at `now`.
+    pub fn feed_at(&mut self, chunk: &[u8], now: Instant) -> Recorded {
         let mut recorded = Recorded::default();
         let mut start = 0;
         for (end, mark) in self.scanner.feed(chunk) {
@@ -279,8 +294,11 @@ impl Recorder {
                 Mark::Prompt => {
                     recorded.phase = Some(Phase::Prompt);
                     recorded.cwd = self.cwd.take();
+                    if recorded.cwd.is_some() {
+                        self.here = recorded.cwd.clone();
+                    }
                     if self.open.as_ref().is_some_and(Running::is_idle) {
-                        let idle = self.open.take().map(|idle| idle.finish(None));
+                        let idle = self.open.take().map(|idle| idle.finish(None, now));
                         recorded
                             .finished
                             .extend(idle.filter(|block| !block.lines.is_empty()));
@@ -288,18 +306,22 @@ impl Recorder {
                 }
                 Mark::Command(command) => {
                     // A command that never ended (ssh, a nested shell) ends here.
-                    let open = self.open.replace(Running::new(Some(command)));
+                    let started = Running::new(Some(command), self.here.clone(), now);
+                    let open = self.open.replace(started);
                     recorded.finished.extend(
                         open.filter(|open| !open.is_idle())
-                            .map(|open| open.finish(None)),
+                            .map(|open| open.finish(None, now)),
                     );
                     self.cwd = None;
                     recorded.phase = Some(Phase::Running);
                 }
                 Mark::Done(exit) => {
                     if self.open.as_ref().is_some_and(|open| !open.is_idle()) {
-                        let open = self.open.replace(Running::new(None));
-                        recorded.finished.extend(open.map(|open| open.finish(exit)));
+                        let idle = Running::new(None, None, now);
+                        let open = self.open.replace(idle);
+                        recorded
+                            .finished
+                            .extend(open.map(|open| open.finish(exit, now)));
                     }
                 }
             }
@@ -320,13 +342,15 @@ const SCREEN_LINES: usize = 24;
 struct Running {
     /// The command line; `None` for output outside any command.
     command: Option<String>,
+    cwd: Option<String>,
+    started: Instant,
     term: Term<VoidListener>,
     parser: Processor,
     newlines: usize,
 }
 
 impl Running {
-    fn new(command: Option<String>) -> Self {
+    fn new(command: Option<String>, cwd: Option<String>, started: Instant) -> Self {
         let config = Config {
             scrolling_history: MAX_LINES,
             ..Config::default()
@@ -334,6 +358,8 @@ impl Running {
         let size = TermSize::new(COLUMNS, SCREEN_LINES);
         Self {
             command,
+            cwd,
+            started,
             term: Term::new(config, &size, VoidListener),
             parser: Processor::new(),
             newlines: 0,
@@ -349,7 +375,7 @@ impl Running {
         self.parser.advance(&mut self.term, bytes);
     }
 
-    fn finish(self, exit: Option<i32>) -> Block {
+    fn finish(self, exit: Option<i32>, now: Instant) -> Block {
         let mut lines = lines(&self.term);
         // Once history is full, lines fell off its top: count them by newline.
         let history_full = self.term.grid().history_size() >= MAX_LINES;
@@ -359,11 +385,18 @@ impl Running {
             lines.len()
         };
         lines.drain(..lines.len().saturating_sub(MAX_LINES));
+        let took = self
+            .command
+            .is_some()
+            .then(|| now.saturating_duration_since(self.started));
         Block {
             command: self.command.unwrap_or_default(),
             exit,
             omitted: seen - lines.len(),
             lines,
+            cwd: self.cwd,
+            took,
+            branch: None,
         }
     }
 }
@@ -605,6 +638,37 @@ mod tests {
             marks,
             vec![(8, Mark::Command(String::new())), (16, Mark::Done(None))]
         );
+    }
+
+    #[test]
+    fn a_block_remembers_where_it_started() {
+        let mut recorder = Recorder::default();
+        recorder.feed(b"\x1b]7;file://mac/proj\x07\x1b]133;A\x07$ ");
+        // `cd sub` moves the shell, but the command ran from /proj.
+        let cd =
+            b"\x1b]133;C;cd sub\x07\x1b]133;D;0\x07\x1b]7;file://mac/proj/sub\x07\x1b]133;A\x07";
+        let done = recorder.feed(cd);
+        assert_eq!(done.finished[0].cwd.as_deref(), Some("/proj"));
+        // The next one starts in /proj/sub.
+        let ls = recorder.feed(b"\x1b]133;C;ls\x07\x1b]133;D;0\x07\x1b]133;A\x07");
+        assert_eq!(ls.finished[0].cwd.as_deref(), Some("/proj/sub"));
+    }
+
+    #[test]
+    fn a_block_knows_how_long_it_took() {
+        let mut recorder = Recorder::default();
+        let start = Instant::now();
+        recorder.feed_at(b"\x1b]133;C;sleep 1\x07", start);
+        let done = recorder.feed_at(
+            b"\x1b]133;D;0\x07\x1b]133;A\x07",
+            start + Duration::from_millis(1500),
+        );
+        assert_eq!(done.finished[0].took, Some(Duration::from_millis(1500)));
+        // Output outside a command (a job notice) has no duration.
+        recorder.feed(b"\x1b]133;C;true\x07\x1b]133;D;0\x07[1] done\r\n");
+        let idle = recorder.feed(A);
+        assert_eq!(idle.finished[0].command, "");
+        assert_eq!(idle.finished[0].took, None);
     }
 
     #[test]

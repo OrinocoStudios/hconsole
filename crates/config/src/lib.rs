@@ -36,6 +36,34 @@ pub struct Config {
     /// with its usual login.
     pub profiles: Vec<Profile>,
     pub relay: RelayConfig,
+    pub ui: UiConfig,
+}
+
+/// How the window looks: the terminal font, used for blocks and the editor too.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    pub font: String,
+    pub font_size: f32,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            font: "Menlo".into(),
+            font_size: 13.0,
+        }
+    }
+}
+
+impl UiConfig {
+    pub const SIZES: std::ops::RangeInclusive<f32> = 9.0..=24.0;
+
+    /// `font_size` brought into [`Self::SIZES`].
+    pub fn size(&self) -> f32 {
+        self.font_size
+            .clamp(*Self::SIZES.start(), *Self::SIZES.end())
+    }
 }
 
 /// One agent with one account: `home` is that account's config dir (for
@@ -144,6 +172,15 @@ impl Config {
                 ));
             }
         }
+        if !UiConfig::SIZES.contains(&self.ui.font_size) {
+            warnings.push(format!(
+                "ui.font_size {} fuera de {}–{}: uso {}",
+                self.ui.font_size,
+                UiConfig::SIZES.start(),
+                UiConfig::SIZES.end(),
+                self.ui.size()
+            ));
+        }
         for name in &self.relay.order {
             if !profiles.iter().any(|p| &p.name == name) {
                 warnings.push(format!("relay.order: «{name}» no es ningún perfil"));
@@ -173,6 +210,37 @@ pub fn expand(path: &Path, user_home: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_defaults_to_menlo_13() {
+        let ui = Config::from_toml("").unwrap().ui;
+        assert_eq!(ui.font, "Menlo");
+        assert_eq!(ui.size(), 13.0);
+    }
+
+    #[test]
+    fn ui_reads_font_and_size() {
+        let ui = Config::from_toml("[ui]\nfont = \"JetBrains Mono\"\nfont_size = 15\n")
+            .unwrap()
+            .ui;
+        assert_eq!(ui.font, "JetBrains Mono");
+        assert_eq!(ui.size(), 15.0);
+    }
+
+    #[test]
+    fn a_size_out_of_range_is_clamped_and_warned() {
+        let config = Config::from_toml("[ui]\nfont_size = 80\n").unwrap();
+        assert_eq!(config.ui.size(), 24.0);
+        assert!(config.warnings().iter().any(|w| w.contains("font_size")));
+        let small = Config::from_toml("[ui]\nfont_size = 2\n").unwrap();
+        assert_eq!(small.ui.size(), 9.0);
+    }
+
+    #[test]
+    fn a_size_in_range_is_not_warned() {
+        let config = Config::from_toml("[ui]\nfont_size = 14\n").unwrap();
+        assert!(config.warnings().is_empty());
+    }
 
     #[test]
     fn profiles_follow_the_relay_order() {

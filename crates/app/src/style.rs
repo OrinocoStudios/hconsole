@@ -1,7 +1,7 @@
 //! The look of the window: one dark palette shared by the iced widgets and
 //! the terminal, plus the few container and button styles the view uses.
 
-use iced::widget::{button, container, markdown, text_input};
+use iced::widget::{button, container, markdown, rule, text_input};
 use iced::{Background, Border, Color, Font, Theme, color};
 use std::sync::LazyLock;
 
@@ -9,24 +9,55 @@ use iced_term::blocks::Ansi;
 #[cfg(test)]
 use iced_term::blocks::{NamedColor, Rgb};
 
-pub const BG: Color = color!(0x111317);
-pub const SURFACE: Color = color!(0x1a1d22);
-pub const RAISED: Color = color!(0x23272e);
-pub const LINE: Color = color!(0x2e333b);
-pub const TEXT: Color = color!(0xe4e6ea);
-pub const MUTED: Color = color!(0x8a919c);
-pub const ACCENT: Color = color!(0x2bb5a6);
+// Warp's dark greys: the body, the bars around it, a lifted surface.
+pub const BG: Color = color!(0x292929);
+pub const SURFACE: Color = color!(0x212121);
+pub const RAISED: Color = color!(0x333333);
+pub const LINE: Color = color!(0x3d3d3d);
+pub const TEXT: Color = color!(0xe8e8e8);
+pub const MUTED: Color = color!(0x9a9a9a);
+pub const ACCENT: Color = color!(0x3ea8f0);
 pub const AGENT: Color = color!(0xa48bf4);
 pub const OK: Color = color!(0x4cc38a);
 pub const WARN: Color = color!(0xe5b454);
 pub const FAIL: Color = color!(0xec6a6a);
 
-pub const MONO: Font = Font::with_name("Menlo");
-pub const MONO_BOLD: Font = Font {
-    weight: iced::font::Weight::Bold,
-    ..MONO
-};
-pub const RADIUS: f32 = 8.0;
+pub const RADIUS: f32 = 6.0;
+
+/// The configured font and size, set once at start.
+static LOOK: std::sync::OnceLock<(Font, f32)> = std::sync::OnceLock::new();
+
+/// Sets the font every terminal, block and editor uses; later calls are ignored.
+pub fn set_font(family: &str, size: f32) {
+    // A font names its family with a 'static str: leaked once, at start.
+    let family: &'static str = Box::leak(family.to_owned().into_boxed_str());
+    let _ = LOOK.set((Font::with_name(family), size));
+}
+
+fn look() -> (Font, f32) {
+    *LOOK.get_or_init(|| (Font::with_name("Menlo"), 13.0))
+}
+
+pub fn mono() -> Font {
+    look().0
+}
+
+pub fn mono_bold() -> Font {
+    Font {
+        weight: iced::font::Weight::Bold,
+        ..mono()
+    }
+}
+
+/// The terminal's text size; the rest of the window scales from it.
+pub fn size() -> f32 {
+    look().1
+}
+
+/// Smaller text (headers, hints), kept readable.
+pub fn small() -> f32 {
+    (size() - 2.0).max(9.0)
+}
 
 /// Built once: iced asks for the theme after every update.
 pub fn theme() -> Theme {
@@ -171,20 +202,51 @@ pub fn chip(color: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// A tab: raised and underlined in the accent colour when it is the active one.
+/// A tab in the title bar: the active one takes the body's colour, as if
+/// it opened into it; the rest stay flat until hovered.
 pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered);
+        let background = if active {
+            Some(BG)
+        } else {
+            hovered.then_some(RAISED)
+        };
         button::Style {
-            background: Some(Background::Color(if active || hovered {
-                RAISED
-            } else {
-                SURFACE
-            })),
+            background: background.map(Background::Color),
             text_color: if active { TEXT } else { MUTED },
-            border: border(if active { ACCENT } else { SURFACE }, 6.0),
+            border: border(Color::TRANSPARENT, 6.0),
             ..button::Style::default()
         }
+    }
+}
+
+/// A command's row in the flow: flat on the body, tinted red when it failed.
+pub fn block(failed: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: failed.then_some(Background::Color(FAIL.scale_alpha(0.07))),
+        text_color: Some(TEXT),
+        ..container::Style::default()
+    }
+}
+
+/// The thin line between blocks and above the editor.
+pub fn hairline(_: &Theme) -> rule::Style {
+    rule::Style {
+        color: LINE,
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
+    }
+}
+
+/// A small raised box over the content, such as a block's actions on hover.
+pub fn floating(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(RAISED)),
+        border: border(LINE, RADIUS),
+        text_color: Some(TEXT),
+        ..container::Style::default()
     }
 }
 
@@ -224,8 +286,8 @@ pub fn reply() -> markdown::Settings {
             },
             inline_code_padding: iced::Padding::from([0, 3]),
             inline_code_color: TEXT,
-            inline_code_font: MONO,
-            code_block_font: MONO,
+            inline_code_font: mono(),
+            code_block_font: mono(),
             link_color: ACCENT,
         },
     );

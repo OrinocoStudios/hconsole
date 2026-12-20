@@ -39,6 +39,17 @@ pub fn label(block: &Block) -> &str {
     }
 }
 
+/// How long a command took, short: `0.3s`, `12s`, `1m 5s`, `1h 1m`.
+pub fn took(took: std::time::Duration) -> String {
+    let secs = took.as_secs();
+    match secs {
+        0..10 => format!("{:.1}s", took.as_secs_f32()),
+        10..60 => format!("{secs}s"),
+        60..3600 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
 /// The block as context for the agent.
 pub fn context(block: &Block) -> String {
     let head = match (block.command.as_str(), block.exit) {
@@ -62,6 +73,16 @@ fn longest_backtick_run(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn durations_read_short() {
+        let ms = |n| super::took(std::time::Duration::from_millis(n));
+        assert_eq!(ms(340), "0.3s");
+        assert_eq!(ms(1_500), "1.5s");
+        assert_eq!(ms(12_400), "12s");
+        assert_eq!(ms(65_000), "1m 5s");
+        assert_eq!(ms(3_700_000), "1h 1m");
+    }
+
     use iced_term::blocks::{Ansi, NamedColor, Run};
 
     use super::*;
@@ -76,7 +97,7 @@ mod tests {
             command: command.into(),
             exit,
             lines: lines.iter().map(|l| vec![run(l)]).collect(),
-            omitted: 0,
+            ..Default::default()
         }
     }
 

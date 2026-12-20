@@ -3,7 +3,7 @@
 //! talks to the agent (⌘I switches). `/cambiar <perfil>` moves the session.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use app::action::Action;
@@ -12,17 +12,18 @@ use app::attach::{self, Attached};
 use app::editor::{self, Mode, Submit};
 use app::feed::{Entry, Feed};
 use app::flow::{self, Segment};
+use app::git;
 use app::guard::guard;
 use app::palette::{self, Item};
-use app::setup::{Target, host_session_vars, load_config, tab_command};
+use app::setup::{Target, font_found, host_session_vars, load_config, tab_command};
 use app::shell;
 use app::style;
 use config::Config;
 use harness::launch::{Dirs, Remote, installed_adapters};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use iced::widget::{
-    Id, button, center, column, container, lazy, markdown, mouse_area, opaque, operation,
-    rich_text, row, scrollable, space, span, stack, text, text_input,
+    Id, button, center, column, container, hover, lazy, markdown, mouse_area, opaque, operation,
+    rich_text, row, rule, scrollable, space, span, stack, text, text_input,
 };
 use iced::{Color, Element, Length, Size, Subscription, Task, window};
 use iced_term::blocks::{Ansi, Block, NamedColor, Phase, Run};
@@ -58,9 +59,19 @@ fn main() -> iced::Result {
     iced_term::setup_env();
     iced::application(App::new, App::update, App::view)
         .title("orinoco-term")
-        .window_size(Size {
-            width: 1400.0,
-            height: 860.0,
+        .window(window::Settings {
+            size: Size {
+                width: 1400.0,
+                height: 860.0,
+            },
+            // The tabs sit in the title bar, beside the traffic lights.
+            #[cfg(target_os = "macos")]
+            platform_specific: window::settings::PlatformSpecific {
+                title_hidden: true,
+                titlebar_transparent: true,
+                fullsize_content_view: true,
+            },
+            ..window::Settings::default()
         })
         .subscription(App::subscription)
         .theme(|_: &App| style::theme())
@@ -80,6 +91,8 @@ struct Tab {
     phase: Phase,
     /// The shell's working directory, shown in the editor.
     cwd: Option<String>,
+    /// The git branch `cwd` is on, read at each prompt.
+    branch: Option<String>,
     /// A line was sent at the prompt and no mark has answered yet.
     awaiting: bool,
     /// No mark answered in time: zsh waits on input (`quote>`), so the live
@@ -179,6 +192,8 @@ enum Message {
     Run(Action),
     RunFirst,
     ClosePalette,
+    /// A press on the title bar's empty part: the window follows the mouse.
+    DragWindow,
 }
 
 impl App {
@@ -192,6 +207,19 @@ impl App {
             });
         for warning in config.warnings() {
             feed.notice(format!("config: {warning}"));
+        }
+        style::set_font(&config.ui.font, config.ui.size());
+        let font_dirs = [
+            PathBuf::from("/System/Library/Fonts"),
+            PathBuf::from("/System/Library/Fonts/Supplemental"),
+            PathBuf::from("/Library/Fonts"),
+            home.join("Library/Fonts"),
+        ];
+        if !font_found(&config.ui.font, &font_dirs) {
+            feed.notice(format!(
+                "config: no encuentro la fuente «{}»: se usa otra del sistema",
+                config.ui.font
+            ));
         }
         let hooks = shell::install(&home.join(STATE))
             .map_err(|e| feed.notice(format!("bloques sin marcas de zsh: {e}")))
@@ -241,8 +269,8 @@ impl App {
                 working_directory: Some(self.home.clone()),
             },
             font: iced_term::settings::FontSettings {
-                size: 13.0,
-                font_type: style::MONO,
+                size: style::size(),
+                font_type: style::mono(),
                 ..Default::default()
             },
             theme: iced_term::settings::ThemeSettings::new(Box::new(style::terminal_palette())),
@@ -257,6 +285,7 @@ impl App {
                     finished: 0,
                     phase: Phase::Unknown,
                     cwd: None,
+                    branch: None,
                     awaiting: false,
                     waiting: false,
                     shown: false,
@@ -294,8 +323,16 @@ impl App {
                 let action = tab.term.handle(iced_term::Command::ProxyToBackend(cmd));
                 let state = tab.term.take_shell_state();
                 tab.finished += state.blocks.len() as u64;
-                tab.blocks
-                    .extend(state.blocks.into_iter().map(|block| (after, block)));
+                // A block ran on the branch the last prompt read.
+                let branch = &tab.branch;
+                tab.blocks.extend(state.blocks.into_iter().map(|mut block| {
+                    block.branch.clone_from(branch);
+                    (after, block)
+                }));
+                // Every prompt confirms the directory: a checkout shows at the next one.
+                if let Some(cwd) = &state.cwd {
+                    tab.branch = git::branch(Path::new(cwd));
+                }
                 let excess = tab.blocks.len().saturating_sub(MAX_BLOCKS);
                 tab.blocks.drain(..excess);
                 tab.cwd = state.cwd.or(tab.cwd.take());
@@ -357,6 +394,7 @@ impl App {
             }
             Message::Run(action) => return self.run(action),
             Message::ClosePalette => return self.close_palette(),
+            Message::DragWindow => return window::latest().and_then(window::drag),
         }
         Task::none()
     }
@@ -655,7 +693,6 @@ impl App {
             body = body.push(
                 mouse_area(
                     container(scrollable(flow).anchor_bottom().height(Length::Fill))
-                        .padding([6, 10])
                         .height(Length::FillPortion(if plain { 2 } else { 3 })),
                 )
                 .on_press(Message::Focus)
@@ -668,12 +705,12 @@ impl App {
             let share = if has_flow && !plain { 2 } else { 3 };
             body = body.push(
                 container(term)
-                    .padding([6, 10])
+                    .padding([6, 16])
                     .width(Length::Fill)
                     .height(Length::FillPortion(share)),
             );
         } else if !has_flow {
-            body = body.push(space::vertical());
+            body = body.push(welcome());
         }
         // Pinned above the editor, whatever the flow shows.
         if let Some(ask) = self.ask_view() {
@@ -728,38 +765,56 @@ impl App {
         opaque(backdrop)
     }
 
+    /// The title bar: the traffic lights, the tabs, and empty space that
+    /// drags the window.
     fn tab_bar(&self) -> Element<'_, Message> {
-        let mut bar = row![].spacing(6).align_y(iced::Alignment::Center);
+        let drag = |width: Length| {
+            mouse_area(space::horizontal().width(width).height(Length::Fill))
+                .on_press(Message::DragWindow)
+        };
+        let mut bar = row![drag(Length::Fixed(78.0))]
+            .spacing(2)
+            .align_y(iced::Alignment::Center)
+            .height(Length::Fill);
         for (at, tab) in self.tabs.iter().enumerate() {
-            let shortcut = if at < 9 {
-                format!("  ⌘{}", at + 1)
-            } else {
-                String::new()
-            };
-            let label = row![
-                text(tab.target.to_string()).size(13),
-                text(shortcut).size(11).color(style::MUTED),
-            ];
             bar = bar.push(
-                button(label)
-                    .padding([5, 12])
+                button(text(self.tab_title(tab)).size(style::small()))
+                    .padding([5, 14])
                     .style(style::tab(at == self.current))
                     .on_press(Message::Run(Action::Tab(at))),
             );
         }
         bar = bar
             .push(
-                button(text("+").size(15))
+                button(text("+").size(style::size()))
                     .padding([2, 10])
                     .style(style::ghost(style::MUTED))
                     .on_press(Message::Run(Action::NewTab)),
             )
-            .push(space::horizontal())
-            .push(text("⌘P acciones · ssh").size(11).color(style::MUTED));
-        container(bar.padding([6, 10]))
+            .push(drag(Length::Fill))
+            .push(
+                button(text("⌘P acciones").size(style::small()))
+                    .padding([3, 10])
+                    .style(style::ghost(style::MUTED))
+                    .on_press(Message::Run(Action::Palette)),
+            );
+        container(bar.padding([0, 8]))
             .width(Length::Fill)
+            .height(38)
             .style(style::bar)
             .into()
+    }
+
+    /// A tab's name: its host over SSH, else the folder its shell is in.
+    fn tab_title(&self, tab: &Tab) -> String {
+        match (&tab.target, &tab.cwd) {
+            (Target::Ssh(host), _) => format!("ssh {host}"),
+            (Target::Local, Some(cwd)) => {
+                let path = tilde(cwd, &self.home);
+                path.rsplit('/').next().unwrap_or(&path).to_owned()
+            }
+            (Target::Local, None) => "local".into(),
+        }
     }
 
     /// The tab's blocks and the agent's entries, in the order they came;
@@ -782,26 +837,20 @@ impl App {
             Segment::Blocks(range) => {
                 let seqs = first + range.start as u64..first + range.end as u64;
                 let run = &blocks[range];
+                let home = &self.home;
                 lazy((id, seqs.clone()), move |_| {
                     column(
                         seqs.clone()
                             .zip(run)
-                            .map(|(seq, (_, b))| block_card(seq, b)),
+                            .map(|(seq, (_, b))| block_card(seq, b, home)),
                     )
-                    .spacing(8)
                 })
                 .into()
             }
-            Segment::Entry(at) => card(&entries[at]),
+            Segment::Entry(at) => container(card(&entries[at])).padding([6, 16]).into(),
         });
         // A lazy hints Shrink: a column of only block runs needs its width set.
-        Some(
-            column(items)
-                .spacing(8)
-                .padding([4, 2])
-                .width(Length::Fill)
-                .into(),
-        )
+        Some(column(items).width(Length::Fill).into())
     }
 
     /// The agent's pending permission request, if any.
@@ -843,10 +892,10 @@ impl App {
             ),
         };
         row![
-            container(text(who).size(11))
+            container(text(who).size(style::small()))
                 .padding([1, 8])
                 .style(style::chip(color)),
-            button(text("nueva sesión").size(11))
+            button(text("nueva sesión").size(style::small()))
                 .padding([1, 6])
                 .style(style::ghost(style::MUTED))
                 .on_press(Message::Run(Action::NewSession)),
@@ -873,23 +922,15 @@ impl App {
         let mut input = text_input(hint, &self.prompt)
             .id(Id::new(EDITOR))
             .on_input(Message::Prompt)
-            .size(14)
+            .size(style::size())
             .padding([6, 4])
             .style(style::bare_input);
         if self.mode == Mode::Shell {
-            input = input.font(style::MONO);
+            input = input.font(style::mono());
         }
         if !self.locked() {
             input = input.on_submit(Message::Send);
         }
-        let place = self
-            .tabs
-            .get(self.current)
-            .map_or(String::new(), |t| match &t.cwd {
-                Some(cwd) => tilde(cwd, &self.home),
-                None => t.target.to_string(),
-            });
-        let status = text(place).size(12).color(style::MUTED);
         let tab = self.tabs.get(self.current);
         let attached = tab.and_then(|t| t.attached.as_ref()).map(|attached| {
             let part = |s| text(s).size(11).color(style::AGENT);
@@ -901,26 +942,30 @@ impl App {
         let line = row![chip]
             .push(attached)
             .push(input)
-            .push(status)
             .spacing(8)
             .align_y(iced::Alignment::Center);
-        let keys = row![
-            text("⌘I terminal/agente   ⌘P acciones   ⌘T pestaña   ⌘1-9 ir   ⌘J agente   ⌘W cerrar")
-                .size(11)
-                .color(style::MUTED),
-            space::horizontal(),
-            self.session_chip(),
-        ]
-        .align_y(iced::Alignment::Center);
+        // Where the next command runs, as Warp shows it under its input.
+        let context = |label: String, color: Color| {
+            container(text(label).size(style::small()).font(style::mono()))
+                .padding([1, 8])
+                .style(style::chip(color))
+        };
+        let mut status = row![].spacing(6).align_y(iced::Alignment::Center);
+        if let Some(tab) = tab {
+            let place = match (&tab.target, &tab.cwd) {
+                (Target::Local, Some(cwd)) => tilde(cwd, &self.home),
+                (target, _) => target.to_string(),
+            };
+            status = status.push(context(place, style::MUTED));
+            if let Some(branch) = &tab.branch {
+                status = status.push(context(branch.clone(), style::OK));
+            }
+        }
+        status = status.push(space::horizontal()).push(self.session_chip());
         column![
-            container(line)
-                .padding([4, 8])
-                .width(Length::Fill)
-                .style(style::card(color.scale_alpha(0.6))),
-            keys,
+            rule::horizontal(1).style(style::hairline),
+            column![line, status].spacing(6).padding([8, 16]),
         ]
-        .spacing(4)
-        .padding([8, 10])
         .into()
     }
 
@@ -945,14 +990,21 @@ impl App {
 
 fn card(entry: &Entry) -> Element<'_, Message> {
     match entry {
-        Entry::User(t) => container(text(t).size(14))
-            .padding([8, 12])
-            .width(Length::Fill)
-            .style(style::card(style::LINE))
-            .into(),
+        // What the user asked: the agent's colour marks it in the flow.
+        Entry::User(t) => container(
+            row![
+                text("✦").size(style::size()).color(style::AGENT),
+                text(t).size(style::size()).width(Length::Fill),
+            ]
+            .spacing(10),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(style::card(style::AGENT.scale_alpha(0.35)))
+        .into(),
         Entry::Agent(reply) => {
             container(markdown::view(reply.items(), style::reply()).map(Message::Link))
-                .padding([4, 12])
+                .padding([2, 12])
                 .width(Length::Fill)
                 .into()
         }
@@ -964,10 +1016,13 @@ fn card(entry: &Entry) -> Element<'_, Message> {
             };
             container(
                 row![
-                    text("⚙").size(13).color(style::MUTED),
-                    text(title).size(13).font(style::MONO).width(Length::Fill),
-                    container(text(status).size(11))
-                        .padding([1, 6])
+                    text("⚙").size(style::small()).color(style::MUTED),
+                    text(title)
+                        .size(style::small())
+                        .font(style::mono())
+                        .width(Length::Fill),
+                    container(text(status).size(style::small()))
+                        .padding([0, 6])
                         .style(style::chip(color)),
                 ]
                 .spacing(8)
@@ -978,62 +1033,51 @@ fn card(entry: &Entry) -> Element<'_, Message> {
             .style(style::card(style::LINE))
             .into()
         }
-        Entry::Notice(t) => text(format!("· {t}")).size(12).color(style::MUTED).into(),
+        Entry::Notice(t) => text(format!("· {t}"))
+            .size(style::small())
+            .color(style::MUTED)
+            .into(),
     }
 }
 
-/// A finished command: its line, how it ended and what it printed.
-fn block_card(seq: u64, block: &Block) -> Element<'static, Message> {
-    let (status, color) = match block.exit {
-        Some(0) => ("0".to_owned(), style::OK),
-        Some(code) => (code.to_string(), style::FAIL),
-        None => ("·".to_owned(), style::MUTED),
-    };
-    // Output outside any command (.zshrc, job notices) has no line or code.
-    let action = |label: &'static str, action| {
-        button(text(label).size(11).color(style::MUTED))
-            .padding([1, 6])
-            .style(style::ghost(style::MUTED))
-            .on_press(Message::Block(seq, action))
-    };
-    let mut actions = row![action("copiar", BlockAction::Copy)].spacing(2);
-    if !block.command.is_empty() {
-        // The editor holds one line: a multi-line command is only repeated.
-        if !block.command.contains('\n') {
-            actions = actions.push(action("editar", BlockAction::Edit));
-        }
-        actions = actions.push(action("repetir", BlockAction::Rerun));
+/// A finished command, Warp-style: where and how long it ran, its line,
+/// what it printed; its actions show on hover.
+fn block_card(seq: u64, block: &Block, home: &Path) -> Element<'static, Message> {
+    let small = |label: String, color: Color| text(label).size(style::small()).color(color);
+    let mut meta = row![].spacing(12).align_y(iced::Alignment::Center);
+    if block.command.is_empty() {
+        // Output outside any command (.zshrc, job notices) has no line or code.
+        meta = meta.push(small(attach::label(block).to_owned(), style::MUTED));
     }
-    actions = actions.push(action("preguntar", BlockAction::Ask));
-    let head: Element<'static, Message> = if block.command.is_empty() {
-        row![
-            text(attach::label(block).to_owned())
-                .size(11)
-                .color(style::MUTED)
-                .width(Length::Fill),
-            actions,
-        ]
-        .align_y(iced::Alignment::Center)
-        .into()
-    } else {
-        row![
-            text("❯").size(13).color(style::ACCENT),
+    if let Some(cwd) = &block.cwd {
+        meta = meta.push(small(tilde(cwd, home), style::MUTED));
+    }
+    if let Some(branch) = &block.branch {
+        meta = meta.push(small(branch.clone(), style::OK.scale_alpha(0.8)));
+    }
+    meta = meta.push(space::horizontal());
+    // An instant command says nothing about how long it took.
+    if let Some(took) = block.took.filter(|t| t.as_millis() >= 100) {
+        meta = meta.push(small(attach::took(took), style::MUTED));
+    }
+    let failed = block.exit.is_some_and(|code| code != 0);
+    if let Some(code) = block.exit.filter(|_| failed) {
+        meta = meta.push(
+            container(text(code.to_string()).size(style::small()))
+                .padding([0, 6])
+                .style(style::chip(style::FAIL)),
+        );
+    }
+    let mut body = column![meta].spacing(4);
+    if !block.command.is_empty() {
+        body = body.push(
             text(block.command.clone())
-                .size(13)
-                .font(style::MONO)
-                .width(Length::Fill),
-            actions,
-            container(text(status).size(11))
-                .padding([1, 6])
-                .style(style::chip(color)),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center)
-        .into()
-    };
-    let mut output = column![];
+                .size(style::size())
+                .font(style::mono_bold()),
+        );
+    }
     if let Some(note) = block.omitted_note() {
-        output = output.push(text(note).size(11).color(style::MUTED));
+        body = body.push(small(note, style::MUTED));
     }
     // An empty line still takes a line's height.
     let blank = [Run {
@@ -1047,27 +1091,80 @@ fn block_card(seq: u64, block: &Block) -> Element<'static, Message> {
             span(run.text.clone())
                 .color(style::ansi(run.fg))
                 .font(if run.bold {
-                    style::MONO_BOLD
+                    style::mono_bold()
                 } else {
-                    style::MONO
+                    style::mono()
                 })
         });
-        output = output.push(
+        body = body.push(
             rich_text::<(), _, _, _>(spans.collect::<Vec<_>>())
-                .size(12)
-                .font(style::MONO),
+                .size(style::size())
+                .font(style::mono()),
         );
     }
-    let edge = if color == style::FAIL {
-        style::FAIL.scale_alpha(0.5)
-    } else {
-        style::LINE
-    };
-    container(column![head, output].spacing(6))
-        .padding([8, 12])
+    let base = container(body)
+        .padding([10, 16])
         .width(Length::Fill)
-        .style(style::card(edge))
-        .into()
+        .style(style::block(failed));
+    let action = |label: &'static str, action| {
+        button(text(label).size(style::small()).color(style::TEXT))
+            .padding([2, 8])
+            .style(style::ghost(style::TEXT))
+            .on_press(Message::Block(seq, action))
+    };
+    let mut actions = row![action("copiar", BlockAction::Copy)].spacing(2);
+    if !block.command.is_empty() {
+        // The editor holds one line: a multi-line command is only repeated.
+        if !block.command.contains('\n') {
+            actions = actions.push(action("editar", BlockAction::Edit));
+        }
+        actions = actions.push(action("repetir", BlockAction::Rerun));
+    }
+    actions = actions.push(action("preguntar", BlockAction::Ask));
+    let top = container(container(actions).padding(2).style(style::floating))
+        .width(Length::Fill)
+        .align_x(iced::Alignment::End)
+        .padding([6, 12]);
+    column![rule::horizontal(1).style(style::hairline), hover(base, top)].into()
+}
+
+/// What an empty tab shows: the app's name and its keys.
+fn welcome() -> Element<'static, Message> {
+    let key = |keys: &'static str, what: &'static str| {
+        row![
+            text(keys)
+                .size(style::small())
+                .font(style::mono())
+                .color(style::ACCENT)
+                .width(80),
+            text(what).size(style::small()).color(style::MUTED),
+        ]
+        .spacing(12)
+    };
+    center(
+        column![
+            text("orinoco-term")
+                .size(style::size() + 12.0)
+                .font(style::mono_bold()),
+            text("terminal con agente · claude · codex · grok")
+                .size(style::small())
+                .color(style::MUTED),
+            space::vertical().height(16),
+            // Left-aligned in its own column, so keys and words line up.
+            column![
+                key("⌘I", "terminal o agente en el editor"),
+                key("⌘P", "acciones, ssh <host>"),
+                key("⌘T  ⌘W", "abrir y cerrar pestaña"),
+                key("⌘1-9", "ir a una pestaña"),
+                key("⌘J", "mostrar u ocultar al agente"),
+                key("⌘E", "ver la terminal viva"),
+            ]
+            .spacing(6),
+        ]
+        .spacing(6)
+        .align_x(iced::Alignment::Center),
+    )
+    .into()
 }
 
 /// `message`, once `delay` has passed.

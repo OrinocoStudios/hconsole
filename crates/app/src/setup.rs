@@ -51,6 +51,18 @@ pub fn load_config(path: &Path, user_home: &Path) -> Result<Config, String> {
     }
 }
 
+/// Whether a font file named like `family` is in one of `dirs` (spaces and
+/// case ignored): iced falls back silently, often to a proportional font.
+pub fn font_found(family: &str, dirs: &[std::path::PathBuf]) -> bool {
+    let squash = |s: &str| s.replace(' ', "").to_lowercase();
+    let family = squash(family);
+    dirs.iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .any(|entry| squash(&entry.file_name().to_string_lossy()).starts_with(&family))
+}
+
 /// Program and args a tab runs for `target`, given the user's shell.
 pub fn tab_command(target: &Target, shell: &str) -> (String, Vec<String>) {
     match target {
@@ -64,6 +76,18 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn a_font_is_found_by_its_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("JetBrainsMono-Regular.ttf"), "").unwrap();
+        fs::write(dir.path().join("Menlo.ttc"), "").unwrap();
+        let dirs = [dir.path().to_path_buf()];
+        assert!(font_found("JetBrains Mono", &dirs));
+        assert!(font_found("menlo", &dirs));
+        assert!(!font_found("Fira Code", &dirs));
+        assert!(!font_found("Menlo", &[dir.path().join("missing")]));
+    }
 
     fn names(vars: &[&str]) -> Vec<String> {
         vars.iter().map(|v| v.to_string()).collect()

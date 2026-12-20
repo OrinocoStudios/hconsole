@@ -1,7 +1,7 @@
 //! The look of the window: one dark palette shared by the iced widgets and
 //! the terminal, plus the few container and button styles the view uses.
 
-use iced::widget::{button, container, markdown, rule, text_input};
+use iced::widget::{button, container, markdown, rule, text_editor, text_input};
 use iced::{Background, Border, Color, Font, Theme, color};
 use std::sync::LazyLock;
 
@@ -267,6 +267,17 @@ pub fn bare_input(_: &Theme, _: text_input::Status) -> text_input::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: border(Color::TRANSPARENT, 0.0),
         icon: MUTED,
+        placeholder: MUTED,
+        value: TEXT,
+        selection: ACCENT.scale_alpha(0.35),
+    }
+}
+
+/// The editor: like [`bare_input`], for the multi-line field.
+pub fn bare_editor(_: &Theme, _: text_editor::Status) -> text_editor::Style {
+    text_editor::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: border(Color::TRANSPARENT, 0.0),
         placeholder: MUTED,
         value: TEXT,
         selection: ACCENT.scale_alpha(0.35),

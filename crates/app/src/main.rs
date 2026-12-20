@@ -9,7 +9,7 @@ use std::sync::mpsc::Sender;
 use app::action::Action;
 use app::agent::{self, Ask, Command, Note, Reply, Settings};
 use app::attach::{self, Attached};
-use app::editor::{self, Mode, Submit};
+use app::editor::{self, History, Mode, Submit};
 use app::feed::{Entry, Feed};
 use app::flow::{self, Segment};
 use app::git;
@@ -23,7 +23,7 @@ use harness::launch::{Dirs, Remote, installed_adapters};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use iced::widget::{
     Id, button, center, column, container, hover, lazy, markdown, mouse_area, opaque, operation,
-    rich_text, row, rule, scrollable, space, span, stack, text, text_input,
+    rich_text, row, rule, scrollable, space, span, stack, text, text_editor, text_input,
 };
 use iced::{Color, Element, Length, Size, Subscription, Task, window};
 use iced_term::blocks::{Ansi, Block, NamedColor, Phase, Run};
@@ -141,7 +141,9 @@ struct App {
     term_size: Option<iced::Size>,
     next_id: u64,
     feed: Feed,
-    prompt: String,
+    prompt: text_editor::Content,
+    /// Commands sent from the editor in terminal mode, for Up and Down.
+    history: History,
     /// Where agent threads send their notes, tagged with their generation.
     notify: UnboundedSender<(u64, Note)>,
     session: Option<Session>,
@@ -175,7 +177,10 @@ struct Session {
 #[derive(Debug, Clone)]
 enum Message {
     Terminal(iced_term::Event),
-    Prompt(String),
+    Edit(text_editor::Action),
+    /// Up (true) or Down past the first or last line: the editor shows the
+    /// command sent before or after.
+    History(bool),
     /// A line sent at the prompt had time to get its mark.
     CheckSent(u64),
     /// A click on the block cards: typing goes back to where it belongs.
@@ -237,7 +242,8 @@ impl App {
             term_size: None,
             next_id: 0,
             feed,
-            prompt: String::new(),
+            prompt: text_editor::Content::new(),
+            history: History::default(),
             notify,
             session: None,
             generation: 0,
@@ -349,7 +355,17 @@ impl App {
                     return self.focus_input();
                 }
             }
-            Message::Prompt(prompt) => self.prompt = prompt,
+            Message::Edit(action) => self.prompt.perform(action),
+            Message::History(back) => {
+                let line = if back {
+                    self.history.back(&self.prompt.text())
+                } else {
+                    self.history.forward()
+                };
+                if let Some(line) = line {
+                    self.set_prompt(&line);
+                }
+            }
             Message::Focus => return self.focus_input(),
             Message::Block(seq, action) => return self.on_block(seq, action),
             Message::Detach => self.set_mode(Mode::Agent, None),
@@ -506,7 +522,10 @@ impl App {
         if self.locked() {
             return Task::none();
         }
-        let line = std::mem::take(&mut self.prompt);
+        let line = std::mem::take(&mut self.prompt).text();
+        if self.mode == Mode::Shell {
+            self.history.push(&line);
+        }
         let attached = self.current_tab_mut().and_then(|t| t.attached.take());
         let submitted = match editor::submit(self.mode, &line) {
             // A block alone is a question too: the default one.
@@ -516,7 +535,7 @@ impl App {
             submitted => submitted,
         };
         let command = match submitted {
-            Submit::Shell(bytes) => return self.type_line(bytes),
+            Submit::Shell(line) => return self.type_line(&line),
             Submit::Nothing => return Task::none(),
             Submit::Prompt(text) => match attached {
                 Some(attached) => {
@@ -537,11 +556,12 @@ impl App {
         Task::none()
     }
 
-    /// Types `bytes` into the current tab's shell, as if at its prompt.
-    fn type_line(&mut self, bytes: Vec<u8>) -> Task<Message> {
+    /// Types `line` and Return into the current tab, as if at its prompt.
+    fn type_line(&mut self, line: &str) -> Task<Message> {
         let Some(tab) = self.tabs.get_mut(self.current) else {
             return Task::none();
         };
+        let bytes = editor::shell_line(line, tab.term.bracketed_paste());
         tab.term.handle(iced_term::Command::ProxyToBackend(
             iced_term::BackendCommand::Write(bytes),
         ));
@@ -552,6 +572,13 @@ impl App {
         // silence means zsh waits for more of the line.
         tab.awaiting = true;
         after(SENT_GRACE, Message::CheckSent(tab.term.id))
+    }
+
+    /// Puts `line` in the editor, the cursor at its end.
+    fn set_prompt(&mut self, line: &str) {
+        self.prompt = text_editor::Content::with_text(line);
+        self.prompt
+            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
     }
 
     fn current_tab_mut(&mut self) -> Option<&mut Tab> {
@@ -580,18 +607,19 @@ impl App {
         match action {
             BlockAction::Copy => iced::clipboard::write(block.text()),
             BlockAction::Edit => {
-                self.prompt = block.command.clone();
+                let command = block.command.clone();
+                self.set_prompt(&command);
                 self.set_mode(Mode::Shell, None);
-                Task::batch([
-                    operation::focus(Id::new(EDITOR)),
-                    operation::move_cursor_to_end(Id::new(EDITOR)),
-                ])
+                operation::focus(Id::new(EDITOR))
             }
             BlockAction::Rerun if !tab.at_prompt() => {
                 self.notice("la terminal está ocupada: repite cuando vuelva el prompt");
                 Task::none()
             }
-            BlockAction::Rerun => self.type_line(editor::shell_line(&block.command)),
+            BlockAction::Rerun => {
+                let command = block.command.clone();
+                self.type_line(&command)
+            }
             BlockAction::Ask => {
                 let attached = Attached::new(block);
                 self.set_mode(Mode::Agent, Some(attached));
@@ -915,21 +943,42 @@ impl App {
             Mode::Agent if self.busy => ("✦ agente", style::AGENT, "trabajando…"),
             Mode::Agent => ("✦ agente", style::AGENT, "pide algo, o /cambiar <perfil>"),
         };
-        let chip = button(text(label).size(12).color(color))
+        let chip = button(text(label).size(style::small()).color(color))
             .padding([3, 10])
             .style(style::ghost(color))
             .on_press(Message::Run(Action::ToggleMode));
-        let mut input = text_input(hint, &self.prompt)
+        // Enter sends, Shift+Enter breaks the line; in terminal mode Up on
+        // the first line and Down on the last browse the history.
+        let cursor = self.prompt.cursor().position.line;
+        let (first, last) = (cursor == 0, cursor + 1 >= self.prompt.line_count());
+        let shell = self.mode == Mode::Shell;
+        let locked = self.locked();
+        let mut input = text_editor(&self.prompt)
             .id(Id::new(EDITOR))
-            .on_input(Message::Prompt)
+            .placeholder(hint)
+            .on_action(Message::Edit)
             .size(style::size())
             .padding([6, 4])
-            .style(style::bare_input);
-        if self.mode == Mode::Shell {
+            .max_height(style::size() * 10.0)
+            .style(style::bare_editor)
+            .key_binding(move |press| {
+                use iced::keyboard::{Key, key::Named};
+                let focused = matches!(press.status, text_editor::Status::Focused { .. });
+                match press.key.as_ref() {
+                    Key::Named(Named::Enter) if focused && !press.modifiers.shift() => {
+                        (!locked).then_some(text_editor::Binding::Custom(Message::Send))
+                    }
+                    Key::Named(Named::ArrowUp) if focused && shell && first => {
+                        Some(text_editor::Binding::Custom(Message::History(true)))
+                    }
+                    Key::Named(Named::ArrowDown) if focused && shell && last => {
+                        Some(text_editor::Binding::Custom(Message::History(false)))
+                    }
+                    _ => text_editor::Binding::from_key_press(press),
+                }
+            });
+        if shell {
             input = input.font(style::mono());
-        }
-        if !self.locked() {
-            input = input.on_submit(Message::Send);
         }
         let tab = self.tabs.get(self.current);
         let attached = tab.and_then(|t| t.attached.as_ref()).map(|attached| {
@@ -1114,11 +1163,9 @@ fn block_card(seq: u64, block: &Block, home: &Path) -> Element<'static, Message>
     };
     let mut actions = row![action("copiar", BlockAction::Copy)].spacing(2);
     if !block.command.is_empty() {
-        // The editor holds one line: a multi-line command is only repeated.
-        if !block.command.contains('\n') {
-            actions = actions.push(action("editar", BlockAction::Edit));
-        }
-        actions = actions.push(action("repetir", BlockAction::Rerun));
+        actions = actions
+            .push(action("editar", BlockAction::Edit))
+            .push(action("repetir", BlockAction::Rerun));
     }
     actions = actions.push(action("preguntar", BlockAction::Ask));
     let top = container(container(actions).padding(2).style(style::floating))

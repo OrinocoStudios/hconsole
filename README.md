@@ -37,6 +37,10 @@ disabled = ["hyperframes"]  # skills que nunca llegan al agente
 [mcps]
 enabled = ["obsidian"]      # MCP permitidos; el resto apagados
 
+[ui]
+font = "Menlo"              # fuente monoespaciada instalada (avisa si no está)
+font_size = 13              # 9–24
+
 # Segunda cuenta de Claude (login una vez: CLAUDE_CONFIG_DIR=~/.claude-cuenta2 claude auth login)
 # [[profiles]]
 # name = "claude-2"
@@ -51,7 +55,9 @@ enabled = ["obsidian"]      # MCP permitidos; el resto apagados
 
 ⌘I terminal/agente · ⌘P acciones (p. ej. `ssh <host>`) · ⌘T pestaña ·
 ⌘1-9 ir · ⌘J mostrar/ocultar agente · ⌘E ver terminal · ⌘W cerrar.
+En el editor: ↩ envía, ⇧↩ nueva línea, ↑/↓ historial de comandos.
 En el agente, `/cambiar <perfil>` mueve la sesión a otro perfil.
+Arrastra la ventana desde la parte vacía de la barra de pestañas.
 
 ## Limitaciones
 

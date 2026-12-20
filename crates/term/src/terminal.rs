@@ -63,6 +63,15 @@ impl Terminal {
         self.backend.take_shell_state()
     }
 
+    /// Whether the program in the terminal asked for bracketed paste, as
+    /// of the last frame drawn.
+    pub fn bracketed_paste(&self) -> bool {
+        self.backend
+            .renderable_content()
+            .terminal_mode
+            .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE)
+    }
+
     pub fn widget_id(&self) -> &iced::widget::Id {
         &self.widget_id
     }

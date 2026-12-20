@@ -709,7 +709,7 @@ impl App {
             Some(tab) => iced_term::TerminalView::show(&tab.term).map(Message::Terminal),
             None => text("no tabs").into(),
         };
-        let mut body = column![self.tab_bar()];
+        let mut body = column![];
         let current = self.tabs.get(self.current);
         // At the prompt the editor is the input: the live terminal hides.
         let at_prompt = current.is_some_and(Tab::hides_terminal);
@@ -744,8 +744,16 @@ impl App {
         if let Some(ask) = self.ask_view() {
             body = body.push(ask);
         }
+        let window = column![
+            self.title_bar(),
+            row![
+                self.sidebar(),
+                rule::vertical(1).style(style::hairline),
+                body.push(self.editor()),
+            ],
+        ];
         // Always a stack, so opening the palette keeps the body's widget state.
-        let mut layers = stack![body.push(self.editor())];
+        let mut layers = stack![window];
         if let Some(palette) = &self.palette {
             layers = layers.push(self.palette_view(palette));
         }
@@ -793,50 +801,86 @@ impl App {
         opaque(backdrop)
     }
 
-    /// The title bar: the traffic lights, the tabs, and empty space that
+    /// The title bar: room for the traffic lights, and empty space that
     /// drags the window.
-    fn tab_bar(&self) -> Element<'_, Message> {
-        let drag = |width: Length| {
-            mouse_area(space::horizontal().width(width).height(Length::Fill))
-                .on_press(Message::DragWindow)
-        };
-        let mut bar = row![drag(Length::Fixed(78.0))]
-            .spacing(2)
-            .align_y(iced::Alignment::Center)
-            .height(Length::Fill);
-        for (at, tab) in self.tabs.iter().enumerate() {
-            bar = bar.push(
-                button(text(self.tab_title(tab)).size(style::small()))
-                    .padding([5, 14])
-                    .style(style::tab(at == self.current))
-                    .on_press(Message::Run(Action::Tab(at))),
-            );
-        }
-        bar = bar
-            .push(
-                button(text("+").size(style::size()))
-                    .padding([2, 10])
-                    .style(style::ghost(style::MUTED))
-                    .on_press(Message::Run(Action::NewTab)),
-            )
-            .push(drag(Length::Fill))
-            .push(
-                button(text("⌘P acciones").size(style::small()))
-                    .padding([3, 10])
-                    .style(style::ghost(style::MUTED))
-                    .on_press(Message::Run(Action::Palette)),
-            );
-        container(bar.padding([0, 8]))
+    fn title_bar(&self) -> Element<'_, Message> {
+        let bar = row![
+            mouse_area(space::horizontal().height(Length::Fill)).on_press(Message::DragWindow),
+            button(text("⌘P acciones").size(style::small()))
+                .padding([3, 10])
+                .style(style::ghost(style::MUTED))
+                .on_press(Message::Run(Action::Palette)),
+        ]
+        .align_y(iced::Alignment::Center)
+        .padding([0, 8]);
+        container(bar)
             .width(Length::Fill)
             .height(38)
             .style(style::bar)
             .into()
     }
 
+    /// The tabs, top to bottom, as Warp's sidebar: each with its name and
+    /// where it is.
+    fn sidebar(&self) -> Element<'_, Message> {
+        let head = row![
+            text("Pestañas").size(style::small()).color(style::MUTED),
+            space::horizontal(),
+            button(text("+").size(style::size()))
+                .padding([0, 8])
+                .style(style::ghost(style::MUTED))
+                .on_press(Message::Run(Action::NewTab)),
+        ]
+        .align_y(iced::Alignment::Center)
+        .padding([6, 6]);
+        let tabs = column(self.tabs.iter().enumerate().map(|(at, tab)| {
+            let active = at == self.current;
+            let (where_, color) = match (&tab.target, &tab.cwd) {
+                _ if tab.phase == Phase::Running && !tab.shown => {
+                    ("● ejecutando".to_owned(), style::ACCENT)
+                }
+                (Target::Ssh(_), _) => ("ssh".to_owned(), style::MUTED),
+                (Target::Local, Some(cwd)) => {
+                    (attach::tail(&tilde(cwd, &self.home), 30), style::MUTED)
+                }
+                (Target::Local, None) => ("local".to_owned(), style::MUTED),
+            };
+            let key = if at < 9 {
+                format!("⌘{}", at + 1)
+            } else {
+                String::new()
+            };
+            let label = column![
+                row![
+                    text(self.tab_title(tab))
+                        .size(style::small() + 1.0)
+                        .font(style::mono())
+                        .width(Length::Fill),
+                    text(key).size(style::small()).color(style::MUTED),
+                ],
+                text(where_).size(style::small() - 1.0).color(color),
+            ]
+            .spacing(2);
+            button(label)
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(style::tab(active))
+                .on_press(Message::Run(Action::Tab(at)))
+                .into()
+        }))
+        .spacing(2);
+        container(column![head, scrollable(tabs).height(Length::Fill)].spacing(4))
+            .padding([4, 8])
+            .width(230)
+            .height(Length::Fill)
+            .style(style::sidebar)
+            .into()
+    }
+
     /// A tab's name: its host over SSH, else the folder its shell is in.
     fn tab_title(&self, tab: &Tab) -> String {
         match (&tab.target, &tab.cwd) {
-            (Target::Ssh(host), _) => format!("ssh {host}"),
+            (Target::Ssh(host), _) => host.clone(),
             (Target::Local, Some(cwd)) => {
                 let path = tilde(cwd, &self.home);
                 path.rsplit('/').next().unwrap_or(&path).to_owned()

@@ -50,6 +50,17 @@ pub fn took(took: std::time::Duration) -> String {
     }
 }
 
+/// `text` cut to its last `max` characters, `…` marking the cut: a path's
+/// end says more than its start.
+pub fn tail(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().skip(count - (max - 1)).collect();
+    format!("…{kept}")
+}
+
 /// The block as context for the agent.
 pub fn context(block: &Block) -> String {
     let head = match (block.command.as_str(), block.exit) {
@@ -73,6 +84,16 @@ fn longest_backtick_run(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_text_keeps_its_end() {
+        assert_eq!(super::tail("~/src", 10), "~/src");
+        assert_eq!(
+            super::tail("/Volumes/disk/orinoco-term", 12),
+            "…rinoco-term"
+        );
+        assert_eq!(super::tail("añoñoño", 4), "…oño");
+    }
+
     #[test]
     fn durations_read_short() {
         let ms = |n| super::took(std::time::Duration::from_millis(n));

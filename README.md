@@ -57,7 +57,7 @@ font_size = 13              # 9–24
 ⌘1-9 ir · ⌘J mostrar/ocultar agente · ⌘E ver terminal · ⌘W cerrar.
 En el editor: ↩ envía, ⇧↩ nueva línea, ↑/↓ historial de comandos.
 En el agente, `/cambiar <perfil>` mueve la sesión a otro perfil.
-Arrastra la ventana desde la parte vacía de la barra de pestañas.
+Pestañas en la barra lateral izquierda; arrastra la ventana desde la barra de arriba.
 
 ## Limitaciones
 

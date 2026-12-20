@@ -17,6 +17,9 @@ pub const LINE: Color = color!(0x3d3d3d);
 pub const TEXT: Color = color!(0xe8e8e8);
 pub const MUTED: Color = color!(0x9a9a9a);
 pub const ACCENT: Color = color!(0x3ea8f0);
+/// Warp's tab sidebar, a shade lighter than the body, and its picked tab.
+pub const SIDEBAR: Color = color!(0x303030);
+pub const PICKED: Color = color!(0x4e4e4e);
 pub const AGENT: Color = color!(0xa48bf4);
 pub const OK: Color = color!(0x4cc38a);
 pub const WARN: Color = color!(0xe5b454);
@@ -202,15 +205,19 @@ pub fn chip(color: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// A tab in the title bar: the active one takes the body's colour, as if
-/// it opened into it; the rest stay flat until hovered.
+/// The tab sidebar on the left.
+pub fn sidebar(_: &Theme) -> container::Style {
+    container::background(SIDEBAR)
+}
+
+/// A tab in the sidebar: the picked one lifted, the rest flat until hovered.
 pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let background = if active {
-            Some(BG)
+            Some(PICKED)
         } else {
-            hovered.then_some(RAISED)
+            hovered.then_some(LINE)
         };
         button::Style {
             background: background.map(Background::Color),

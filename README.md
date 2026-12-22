@@ -1,4 +1,4 @@
-# orinoco-term
+# HConsole
 
 Terminal al estilo Warp, en Rust (iced), con un harness propio delante de los
 CLIs oficiales de Claude, Codex y Grok: cada uno corre con **su login local**,

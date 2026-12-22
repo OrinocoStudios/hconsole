@@ -366,7 +366,7 @@ const CLAUDE_NATIVE_TOOLS: &[&str] = &[
 ];
 
 /// The team's name as an MCP server.
-const TEAM_SERVER: &str = "equipo";
+const TEAM_SERVER: &str = "team";
 
 fn team_server(team: &TeamServer) -> Value {
     json!({
@@ -463,7 +463,7 @@ mod tests {
             }));
             let s = prepare(&Profile::of(agent), &f.dirs, &request).unwrap();
             let server = &s.session_new["mcpServers"][0];
-            assert_eq!(server["name"], "equipo", "{agent:?}");
+            assert_eq!(server["name"], "team", "{agent:?}");
             assert_eq!(server["args"], json!(["--team", "/tmp/t/s"]));
         }
     }

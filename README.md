@@ -72,9 +72,10 @@ más usados. Las sugerencias salen del historial de zsh.
 Doble clic en una pestaña la renombra; sin nombre vuelve al de su carpeta. Un
 clic en un grupo lo pliega. Clic derecho o ⌘G: agrupar, mover, renombrar.
 En el editor: ↩ envía, ⇧↩ nueva línea, ↑/↓ historial de comandos.
-En el agente, `/cambiar <perfil>` mueve la sesión a otro perfil.
+En el agente, `/switch <perfil>` mueve la sesión a otro perfil. También valen los nombres en
+español: `/cambiar` y `/equipo`.
 
-**Equipo:** `/equipo <tarea>` (o pedirlo con tus palabras) hace que el agente
+**Equipo:** `/team <tarea>` (o pedirlo con tus palabras) hace que el agente
 reparta el trabajo entre tus otras cuentas, hasta tres a la vez. Los ayudantes
 solo leen, se ven en el flujo y se pueden parar. Gastan la cuota de su cuenta.
 Aún no funciona en pestañas SSH. En ⌘G → «Cuentas permitidas en la pestaña» se

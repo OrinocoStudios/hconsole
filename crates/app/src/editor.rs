@@ -24,7 +24,7 @@ pub enum Submit {
     /// A line for the current terminal; [`shell_line`] makes it bytes.
     Shell(String),
     Prompt(String),
-    /// `/cambiar <perfil>`: move the session to that profile.
+    /// `/switch <perfil>`: move the session to that profile.
     Switch(String),
     Nothing,
 }
@@ -52,23 +52,34 @@ pub fn submit(mode: Mode, line: &str) -> Submit {
         return Submit::Shell(line.to_owned());
     }
     let line = line.trim();
-    match line
-        .strip_prefix("/cambiar ")
-        .or_else(|| line.strip_prefix("/switch "))
-        .map(str::trim)
-    {
+    match argument(line, SWITCH) {
         Some("") => Submit::Nothing,
         Some(profile) => Submit::Switch(profile.into()),
-        None if line.is_empty() || line == "/cambiar" || line == "/switch" => Submit::Nothing,
+        None if line.is_empty() || argument(line, TEAM) == Some("") => Submit::Nothing,
         None => Submit::Prompt(line.into()),
     }
 }
 
-/// `/equipo <tarea>` spelled out for the agent; any other prompt as it is.
+/// The names of each command: the one shown, then its Spanish alias.
+const SWITCH: [&str; 2] = ["/switch", "/cambiar"];
+const TEAM: [&str; 2] = ["/team", "/equipo"];
+
+/// What follows the command in `line`, if `line` is that command.
+fn argument<'a>(line: &'a str, names: [&str; 2]) -> Option<&'a str> {
+    let line = line.trim();
+    let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    names.contains(&name).then(|| rest.trim())
+}
+
+pub fn asks_the_team(line: &str) -> bool {
+    argument(line, TEAM).is_some()
+}
+
+/// `/team <tarea>` spelled out for the agent; any other prompt as it is.
 pub fn for_the_agent(prompt: &str) -> String {
-    match prompt.strip_prefix("/equipo ").map(str::trim) {
+    match argument(prompt, TEAM) {
         Some(task) if !task.is_empty() => format!(
-            "Use your team for this: split it with the `delegate` tool of the `equipo` server \
+            "Use your team for this: split it with the `delegate` tool of the `team` server \
              among the agents it lists, wait for them all, then compare what they say and give \
              me your conclusion, naming who said what where they differ.\n\n{task}"
         ),
@@ -154,10 +165,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn equipo_asks_for_the_team() {
-        let sent = for_the_agent("/equipo revisa el login");
-        assert!(sent.contains("`delegate`") && sent.ends_with("revisa el login"));
-        assert_eq!(for_the_agent("revisa el equipo"), "revisa el equipo");
+    fn team_asks_for_the_team() {
+        for line in ["/team revisa el login", "/equipo revisa el login"] {
+            assert!(asks_the_team(line), "{line}");
+            let sent = for_the_agent(line);
+            assert!(sent.contains("`delegate`") && sent.ends_with("revisa el login"));
+        }
+        for line in ["revisa el equipo", "/teams revisa"] {
+            assert!(!asks_the_team(line), "{line}");
+            assert_eq!(for_the_agent(line), line);
+        }
+    }
+
+    #[test]
+    fn team_without_a_task_does_nothing() {
+        assert_eq!(submit(Mode::Agent, "/team "), Submit::Nothing);
     }
 
     #[test]
@@ -264,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn cambiar_and_switch_move_the_session() {
+    fn switch_and_cambiar_move_the_session() {
         assert_eq!(
             submit(Mode::Agent, "/cambiar codex"),
             Submit::Switch("codex".into())
@@ -276,15 +298,15 @@ mod tests {
     }
 
     #[test]
-    fn cambiar_without_a_profile_does_nothing() {
-        assert_eq!(submit(Mode::Agent, "/cambiar  "), Submit::Nothing);
+    fn switch_without_a_profile_does_nothing() {
+        assert_eq!(submit(Mode::Agent, "/switch  "), Submit::Nothing);
     }
 
     #[test]
-    fn in_shell_mode_cambiar_is_just_a_command() {
+    fn in_shell_mode_switch_is_just_a_command() {
         assert_eq!(
-            submit(Mode::Shell, "/cambiar codex"),
-            Submit::Shell("/cambiar codex".into())
+            submit(Mode::Shell, "/switch codex"),
+            Submit::Shell("/switch codex".into())
         );
     }
 }

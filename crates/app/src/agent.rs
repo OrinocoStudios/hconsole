@@ -23,7 +23,7 @@ use serde_json::Value;
 pub enum Command {
     Prompt(String),
     /// Moves the session to this profile, which may be newer than the
-    /// session: the user's `/cambiar`.
+    /// session: the user's `/switch`.
     Switch(Profile),
     /// Nothing but coming up, which shows a past session's history.
     Open,

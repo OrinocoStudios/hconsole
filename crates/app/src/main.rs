@@ -1,6 +1,6 @@
 //! The orinoco-term window: tabs in a sidebar, the terminal, the agent's cards
 //! below it and one editor at the bottom that types into the terminal or
-//! talks to the agent (⌘I switches). `/cambiar <perfil>` moves the session.
+//! talks to the agent (⌘I switches). `/switch <perfil>` moves the session.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1480,7 +1480,7 @@ impl App {
         let Some(profile) = profiles.into_iter().find(|p| p.name == name) else {
             return;
         };
-        self.user(&format!("/cambiar {name}"));
+        self.user(&format!("/switch {name}"));
         self.ask(Command::Switch(profile));
     }
 
@@ -1495,7 +1495,7 @@ impl App {
             self.known.ran(line.trim_end());
         }
         if self.mode == Mode::Agent
-            && line.trim_start().starts_with("/equipo")
+            && editor::asks_the_team(&line)
             && let Some(why) = self.no_team()
         {
             self.prompt = text_editor::Content::with_text(&line);
@@ -2323,7 +2323,7 @@ impl App {
             Mode::Agent => (
                 "✦ agente",
                 style::AGENT,
-                "pide algo, /equipo <tarea> o /cambiar <perfil>",
+                "pide algo, /team <tarea> o /switch <perfil>",
             ),
         };
         let chip = button(text(label).size(style::small()).color(color))

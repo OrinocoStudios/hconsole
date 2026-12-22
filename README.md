@@ -53,11 +53,23 @@ font_size = 13              # 9–24
 
 ## Atajos
 
-⌘I terminal/agente · ⌘P acciones (p. ej. `ssh <host>`) · ⌘T pestaña ·
-⌘1-9 ir · ⌘J mostrar/ocultar agente · ⌘E ver terminal · ⌘W cerrar.
+⌘I terminal/agente · ⌘P acciones (↑/↓ eligen, ↩ ejecuta; p. ej. `ssh <host>`) ·
+⌘T pestaña · ⌘1-9 ir · ⌘W cerrar · ⌘K o `clear` limpiar · ⌘J mostrar/ocultar
+agente · ⌘E ver terminal.
 En el editor: ↩ envía, ⇧↩ nueva línea, ↑/↓ historial de comandos.
 En el agente, `/cambiar <perfil>` mueve la sesión a otro perfil.
-Pestañas en la barra lateral izquierda; arrastra la ventana desde la barra de arriba.
+Arrastra la ventana desde la barra de arriba.
+
+## Uso
+
+- **Pestañas:** en la barra izquierda; cada una tiene su propia conversación
+  con el agente.
+- **Archivos:** suelta uno en la ventana y se escribe su ruta. En una pestaña
+  SSH antes se sube con `scp` a `~/orinoco-uploads/` del host.
+- **Al reabrir** vuelve todo como estaba: pestañas, carpetas, tarjetas,
+  conversaciones y lo escrito a medias. Lo que estuviera ejecutándose no
+  sigue. Se guarda en `~/.local/state/orinoco-term/workspace.json` (solo lo
+  lee tu usuario); bórralo con la app cerrada para empezar de cero.
 
 ## Limitaciones
 

@@ -168,9 +168,15 @@ fn start_with(profiles: &[(&str, Agent, Script)], saved: Option<Saved>) -> Resul
         logs: logs.clone(),
     };
     let (tx, events) = channel();
+    let order = profiles
+        .iter()
+        .map(|(n, _, _)| n.to_string())
+        .filter(|n| !n.starts_with("spare"))
+        .collect();
     let driver = Driver::start(
         fakes,
         profiles.iter().map(|(n, a, _)| profile(n, *a)).collect(),
+        order,
         PathBuf::from("/work"),
         tx,
         Arc::new(|method: &str, _: &Value| Err(RpcError::method_not_found(method))),
@@ -518,6 +524,22 @@ fn switching_to_another_account_of_the_same_agent_resumes() {
     run.driver.switch("claude-2").unwrap();
     run.driver.prompt("again").unwrap();
     assert_eq!(prompts(&run, "claude-2"), ["again"]);
+}
+
+#[test]
+fn a_profile_outside_the_relay_order_is_only_used_when_asked_for() {
+    let mut run = start(&[
+        ("spare", Agent::Grok, Script::default()),
+        ("a", Agent::Claude, quota_then(Turn::QuotaChunk)),
+    ])
+    .unwrap();
+    assert_eq!(run.driver.active(), "a");
+    assert!(matches!(
+        run.driver.prompt("hi"),
+        Err(DriveError::Exhausted)
+    ));
+    run.driver.switch("spare").unwrap();
+    assert_eq!(run.driver.active(), "spare");
 }
 
 #[test]

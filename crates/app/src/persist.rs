@@ -13,6 +13,7 @@ use crate::feed::{Entry, Feed};
 use crate::setup::Target;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Workspace {
     /// The tab shown.
     pub current: usize,
@@ -25,6 +26,8 @@ pub struct Workspace {
     pub history: Vec<String>,
     /// The window's width and height.
     pub size: Option<(f32, f32)>,
+    /// The account last chosen: new conversations start on it.
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,6 +159,7 @@ mod tests {
             draft: "a medias".into(),
             history: vec!["ls".into()],
             size: Some((1200.0, 800.0)),
+            account: Some("claude-2".into()),
             current: 1,
             tabs: vec![
                 SavedTab {
@@ -240,6 +244,17 @@ mod tests {
         save(&path, &workspace()).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_file_from_an_older_version_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut old = serde_json::to_value(workspace()).unwrap();
+        old.as_object_mut().unwrap().remove("account").unwrap();
+        std::fs::write(&path, old.to_string()).unwrap();
+        let loaded = load(&path).expect("missing fields take their default");
+        assert_eq!((loaded.tabs.len(), loaded.account), (2, None));
     }
 
     #[test]

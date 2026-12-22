@@ -99,7 +99,8 @@ fn main() {
         "reject"
     };
     let answer = Arc::new(move |method: &str, params: &Value| pick(method, params, kind));
-    let mut driver = Driver::start(launcher, profiles, cwd, tx, answer, None)
+    let order = profiles.iter().map(|p| p.name.clone()).collect();
+    let mut driver = Driver::start(launcher, profiles, order, cwd, tx, answer, None)
         .unwrap_or_else(|e| panic!("start: {e}"));
     for step in steps {
         println!("\n>>> [{}] {step}", driver.active());

@@ -50,6 +50,8 @@ pub struct Settings {
     pub cwd: PathBuf,
     /// The SSH host the session works on, if any.
     pub remote: Option<Remote>,
+    /// The account to start on, if the user chose one.
+    pub first: Option<String>,
     /// A session from an earlier run to pick up.
     pub saved: Option<Saved>,
 }
@@ -68,9 +70,17 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         dirs,
         cwd,
         remote,
+        first,
         saved,
     } = settings;
-    let profiles = config.ordered_profiles();
+    let profiles = config.profiles();
+    let mut order = config.relay_order();
+    order.retain(|name| profiles.iter().any(|p| &p.name == name));
+    // The chosen account leads, whatever the relay order says.
+    if let Some(first) = first.filter(|name| profiles.iter().any(|p| &p.name == name)) {
+        order.retain(|name| *name != first);
+        order.insert(0, first);
+    }
     let skills = skills::discover(&skills::user_roots(&dirs.user_home));
     let preamble = config
         .harness
@@ -117,7 +127,7 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         Ok(permission_reply(choice.recv().ok().flatten().as_deref()))
     });
 
-    let mut driver = match Driver::start(launcher, profiles, cwd, events, requests, saved) {
+    let mut driver = match Driver::start(launcher, profiles, order, cwd, events, requests, saved) {
         Ok(driver) => driver,
         Err(e) => return notify(Note::Done(Err(e.to_string()))),
     };

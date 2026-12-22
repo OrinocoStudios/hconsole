@@ -82,9 +82,8 @@ where
 
 pub struct Driver<L> {
     launcher: L,
-    /// The profiles in relay order.
     profiles: Vec<Profile>,
-    /// Their names, in the same order, for [`relay::next_profile`].
+    /// The names of those a session may be handed to unasked, in turn.
     order: Vec<String>,
     cwd: PathBuf,
     recorder: Arc<Recorder>,
@@ -103,12 +102,13 @@ struct Live {
 }
 
 impl<L: Launcher> Driver<L> {
-    /// Starts a session on the first of `profiles`, given in relay order,
-    /// that comes up. With `saved`, its profile is tried first and loads that
+    /// Starts a session on the first profile in `order` that comes up; the
+    /// rest of `profiles` are only used when asked for. With `saved`, its profile is tried first and loads that
     /// session; when it cannot, a new one starts there and the user is told.
     pub fn start(
         launcher: L,
         profiles: Vec<Profile>,
+        order: Vec<String>,
         cwd: PathBuf,
         events: Sender<Event>,
         requests: Requests,
@@ -124,16 +124,18 @@ impl<L: Launcher> Driver<L> {
             events,
             requests,
         });
-        let order: Vec<String> = profiles.iter().map(|p| p.name.clone()).collect();
-        let saved = saved.filter(|s| order.contains(&s.profile));
-        // The saved profile first, then the rest in relay order.
+        let named = |name: &str| profiles.iter().find(|p| p.name == name);
+        let saved = saved.filter(|s| named(&s.profile).is_some());
+        // The saved profile first, then the relay order.
         let first = saved.as_ref().map(|s| s.profile.as_str());
-        let tries = profiles
-            .iter()
-            .filter(|p| Some(p.name.as_str()) == first)
-            .chain(profiles.iter().filter(|p| Some(p.name.as_str()) != first));
+        let rest = order.iter().map(String::as_str);
+        let tries: Vec<Profile> = first
+            .into_iter()
+            .chain(rest.filter(|name| Some(*name) != first))
+            .filter_map(|name| named(name).cloned())
+            .collect();
         let mut exhausted = HashSet::new();
-        for profile in tries {
+        for profile in &tries {
             let previous = saved
                 .as_ref()
                 .filter(|s| s.profile == profile.name)

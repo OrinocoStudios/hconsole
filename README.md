@@ -55,7 +55,7 @@ font_size = 13              # 9–24
 
 ⌘I terminal/agente · ⌘P acciones (↑/↓ eligen, ↩ ejecuta; p. ej. `ssh <host>`) ·
 ⌘T pestaña · ⌘1-9 ir · ⌘W cerrar · ⌘K o `clear` limpiar · ⌘J mostrar/ocultar
-agente · ⌘E ver terminal.
+agente · ⌘E ver terminal · ⌘U cuentas.
 En el editor: ↩ envía, ⇧↩ nueva línea, ↑/↓ historial de comandos.
 En el agente, `/cambiar <perfil>` mueve la sesión a otro perfil.
 Arrastra la ventana desde la barra de arriba.
@@ -64,6 +64,10 @@ Arrastra la ventana desde la barra de arriba.
 
 - **Pestañas:** en la barra izquierda; cada una tiene su propia conversación
   con el agente.
+- **Cuentas:** ⌘U, o un clic en la etiqueta de abajo a la derecha, elige con
+  qué cuenta sigue la conversación; las nuevas usan la última elegida. Ahí
+  mismo se añade otra: se abre una pestaña con su inicio de sesión y queda
+  apuntada en `config.toml`.
 - **Archivos:** suelta uno en la ventana y se escribe su ruta. En una pestaña
   SSH antes se sube con `scp` a `~/orinoco-uploads/` del host.
 - **Al reabrir** vuelve todo como estaba: pestañas, carpetas, tarjetas,

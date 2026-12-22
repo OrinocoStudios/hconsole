@@ -21,6 +21,7 @@ pub fn shortcut(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<A
         'j' => Some(Action::ToggleAgent),
         'e' => Some(Action::ShowTerminal),
         'k' => Some(Action::Clear),
+        'u' => Some(Action::Accounts),
         digit @ '1'..='9' => Some(Action::Tab(digit as usize - '1' as usize)),
         _ => None,
     }
@@ -67,6 +68,7 @@ mod tests {
         assert_eq!(cmd("j"), Some(Action::ToggleAgent));
         assert_eq!(cmd("e"), Some(Action::ShowTerminal));
         assert_eq!(cmd("k"), Some(Action::Clear));
+        assert_eq!(cmd("u"), Some(Action::Accounts));
     }
 
     #[test]

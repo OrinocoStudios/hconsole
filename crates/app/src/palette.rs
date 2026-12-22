@@ -1,6 +1,9 @@
 //! The command palette (⌘P): everything the window can do, found by typing
 //! a few letters of it.
 
+use config::Agent;
+
+use crate::accounts::Account;
 pub use crate::action::Action;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +28,7 @@ pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
         ),
         item("Mostrar u ocultar la terminal".into(), Action::ShowTerminal),
         item("Limpiar la pestaña".into(), Action::Clear),
+        item("Elegir o añadir cuenta del agente".into(), Action::Accounts),
     ];
     items.extend(hosts.iter().map(|h| ssh(h)));
     items.extend(
@@ -33,6 +37,25 @@ pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
             .map(|p| item(format!("Agente: cambiar a {p}"), Action::Profile(p.clone()))),
     );
     items
+}
+
+/// The account list: `active` first and marked, then how to add another.
+pub fn accounts(accounts: &[Account], active: &str) -> Vec<Item> {
+    let account = |a: &Account| Item {
+        label: format!("{} {}", if a.name == active { "●" } else { "○" }, a.label()),
+        action: Action::Profile(a.name.clone()),
+    };
+    let (current, others): (Vec<_>, Vec<_>) = accounts.iter().partition(|a| a.name == active);
+    let add = Agent::ALL.map(|agent| Item {
+        label: format!("+ Añadir cuenta de {}", agent.name()),
+        action: Action::AddAccount(agent),
+    });
+    current
+        .into_iter()
+        .chain(others)
+        .map(account)
+        .chain(add)
+        .collect()
 }
 
 fn ssh(host: &str) -> Item {
@@ -119,6 +142,29 @@ pub fn step(selected: usize, found: usize, down: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_account_list_leads_with_the_active_one() {
+        let account = |name: &str| Account {
+            name: name.into(),
+            who: None,
+            ready: true,
+        };
+        let items = accounts(&[account("claude"), account("codex")], "codex");
+        let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "● codex",
+                "○ claude",
+                "+ Añadir cuenta de claude",
+                "+ Añadir cuenta de codex",
+                "+ Añadir cuenta de grok",
+            ]
+        );
+        assert_eq!(items[1].action, Action::Profile("claude".into()));
+        assert_eq!(items[2].action, Action::AddAccount(Agent::Claude));
+    }
 
     #[test]
     fn arrows_walk_the_rows_shown_and_wrap() {

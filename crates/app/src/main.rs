@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
+use app::accounts;
 use app::action::Action;
 use app::agent::{self, Ask, Command, Note, Reply, Settings};
 use app::attach::{self, Attached};
@@ -93,6 +94,10 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
 }
 
+fn config_file(home: &Path) -> PathBuf {
+    home.join(".config/orinoco-term/config.toml")
+}
+
 /// Where the window's state is kept between runs.
 fn workspace_file(home: &Path) -> PathBuf {
     home.join(STATE).join("workspace.json")
@@ -126,6 +131,8 @@ struct Tab {
     since: usize,
     /// This tab's own agent conversation.
     chat: Chat,
+    /// A command to run at the shell's first prompt.
+    at_start: Option<String>,
     /// When an SSH tab was opened again with the app.
     reopened: Option<std::time::Instant>,
 }
@@ -201,6 +208,8 @@ struct App {
     /// Whether the agent's cards are shown under the terminal.
     show_agent: bool,
     palette: Option<Palette>,
+    /// The account last chosen, for new conversations.
+    account: Option<String>,
     /// The window's size, once it said.
     size: Option<(f32, f32)>,
     /// A save is due.
@@ -209,6 +218,8 @@ struct App {
 
 /// The open command palette: what is typed and what it can run.
 struct Palette {
+    /// What the empty search box says.
+    hint: &'static str,
     query: String,
     items: Vec<Item>,
     /// What `query` matches, searched when it changes rather than per frame.
@@ -270,11 +281,10 @@ impl App {
         let home = home();
         let saved = persist::load(&workspace_file(&home)).unwrap_or_default();
         let mut feed = Feed::default();
-        let config = load_config(&home.join(".config/orinoco-term/config.toml"), &home)
-            .unwrap_or_else(|e| {
-                feed.notice(format!("config: {e}"));
-                Config::default()
-            });
+        let config = load_config(&config_file(&home), &home).unwrap_or_else(|e| {
+            feed.notice(format!("config: {e}"));
+            Config::default()
+        });
         for warning in config.warnings() {
             feed.notice(format!("config: {warning}"));
         }
@@ -313,6 +323,7 @@ impl App {
             mode: saved.mode,
             show_agent,
             palette: None,
+            account: saved.account,
             size: saved.size,
             saving: false,
         };
@@ -381,6 +392,7 @@ impl App {
             draft: self.prompt.text(),
             history: self.history.entries().to_vec(),
             size: self.size,
+            account: self.account.clone(),
         }
     }
 
@@ -433,6 +445,7 @@ impl App {
                     attached: None,
                     since: 0,
                     chat: Chat::default(),
+                    at_start: None,
                     reopened: None,
                 });
                 self.select(self.tabs.len() - 1);
@@ -547,6 +560,13 @@ impl App {
                 }
                 if marked {
                     let save = self.save_soon();
+                    let tab = &mut self.tabs[at];
+                    if tab.phase == Phase::Prompt
+                        && let Some(command) = tab.at_start.take()
+                    {
+                        let ran = self.type_line_in(at, &command);
+                        return Task::batch([save, ran]);
+                    }
                     if at == self.current {
                         return Task::batch([save, self.focus_input()]);
                     }
@@ -674,8 +694,117 @@ impl App {
             .into_iter()
             .map(|p| p.name)
             .collect();
-        let items = palette::items(&hosts, &profiles);
+        self.show_palette(
+            "busca una acción, o ssh <host>",
+            palette::items(&hosts, &profiles),
+        )
+    }
+
+    /// The accounts, with who each is signed in as, read afresh each time.
+    fn open_accounts(&mut self) -> Task<Message> {
+        let accounts = accounts::list(&self.config, &self.home);
+        let items = palette::accounts(&accounts, &self.account());
+        self.show_palette("elige la cuenta del agente", items)
+    }
+
+    /// The account the current tab's conversation is on, or would start on.
+    fn account(&self) -> String {
+        let chat = self.chat();
+        let live = chat.and_then(|c| c.session.as_ref()?.profile.clone());
+        let saved = || chat.and_then(|c| Some(c.saved.as_ref()?.profile.clone()));
+        let chosen = || {
+            let named = |p: &config::Profile| Some(&p.name) == self.account.as_ref();
+            self.account
+                .clone()
+                .filter(|_| self.config.profiles().iter().any(named))
+        };
+        let first = || self.config.relay_order().into_iter().next();
+        live.or_else(saved)
+            .or_else(chosen)
+            .or_else(first)
+            .unwrap_or_default()
+    }
+
+    /// Uses account `name` from here on: this tab's conversation moves to
+    /// it, and new ones start on it. One nobody signed in to asks for that.
+    fn use_account(&mut self, name: String) {
+        if self.busy() {
+            self.notice("el agente está ocupado: cambia cuando termine");
+            return;
+        }
+        let accounts = accounts::list(&self.config, &self.home);
+        let Some(account) = accounts.iter().find(|a| a.name == name) else {
+            self.notice(format!("no hay ninguna cuenta «{name}»: ⌘U las muestra"));
+            return;
+        };
+        if !account.ready {
+            self.sign_in(&name);
+            return;
+        }
+        let talking = self
+            .chat()
+            .is_some_and(|c| c.session.is_some() || c.saved.is_some());
+        if talking && self.account() != name {
+            self.switch(name.clone());
+        }
+        self.account = Some(name);
+    }
+
+    /// Adds an account for `agent` to the config and opens its login.
+    fn add_account(&mut self, agent: config::Agent) {
+        let profile = accounts::next(&self.config, agent, &self.home);
+        if let Err(why) = self.write_account(&profile) {
+            self.notice(format!("cuenta no añadida: {why}"));
+            return;
+        }
+        self.sign_in(&profile.name);
+    }
+
+    fn write_account(&mut self, profile: &config::Profile) -> Result<(), String> {
+        let path = config_file(&self.home);
+        let text = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            read => read.map_err(|e| e.to_string())?,
+        };
+        let text = accounts::added(&text, profile)?;
+        if let Some(dir) = &profile.home {
+            harness::home::create_private_dir(dir).map_err(|e| e.to_string())?;
+        }
+        let write = || {
+            std::fs::create_dir_all(path.parent().expect("a file in a folder"))?;
+            std::fs::write(&path, text)
+        };
+        write().map_err(|e| e.to_string())?;
+        self.config = load_config(&path, &self.home)?;
+        Ok(())
+    }
+
+    /// Opens a tab that runs the login of account `name`: the user
+    /// completes it there.
+    fn sign_in(&mut self, name: &str) {
+        let profiles = self.config.profiles();
+        let Some(profile) = profiles.iter().find(|p| p.name == name) else {
+            return;
+        };
+        let command = accounts::login_command(profile);
+        if !self.open_in(Target::Local, None) {
+            return;
+        }
+        self.mode = Mode::Shell;
+        self.notice(format!(
+            "inicia sesión en «{name}» en esta pestaña; después elígela con ⌘U"
+        ));
+        if self.hooks.is_some() && self.shell.ends_with("zsh") {
+            self.tabs.last_mut().expect("just opened").at_start = Some(command);
+        } else {
+            // No mark says when this shell is ready: it reads this then.
+            let _ = self.type_line(&command);
+        }
+    }
+
+    fn show_palette(&mut self, hint: &'static str, items: Vec<Item>) -> Task<Message> {
         self.palette = Some(Palette {
+            hint,
             query: String::new(),
             found: items.clone(),
             items,
@@ -697,11 +826,13 @@ impl App {
         // Anything else, the palette's toggle included, closes it.
         self.palette = None;
         match action {
+            Action::Accounts => return self.open_accounts(),
+            Action::AddAccount(agent) => self.add_account(agent),
             Action::NewTab => self.open(Target::Local),
             Action::CloseTab => return self.close_tab(self.current),
             Action::Tab(at) if at < self.tabs.len() => self.select(at),
             Action::Ssh(host) => self.open(Target::Ssh(host)),
-            Action::Profile(profile) => self.switch(profile),
+            Action::Profile(profile) => self.use_account(profile),
             Action::NewSession => self.new_session(),
             Action::ToggleAgent => self.show_agent = !self.show_agent,
             Action::ToggleMode => {
@@ -760,10 +891,6 @@ impl App {
     }
 
     fn switch(&mut self, profile: String) {
-        if self.busy() {
-            self.notice("el agente está ocupado: cambia cuando termine");
-            return;
-        }
         self.user(&format!("/cambiar {profile}"));
         self.ask(Command::Switch(profile));
     }
@@ -798,7 +925,7 @@ impl App {
                 }
             },
             Submit::Switch(profile) => {
-                self.switch(profile);
+                self.use_account(profile);
                 return Task::none();
             }
         };
@@ -808,7 +935,11 @@ impl App {
 
     /// Types `line` and Return into the current tab, as if at its prompt.
     fn type_line(&mut self, line: &str) -> Task<Message> {
-        let Some(tab) = self.tabs.get_mut(self.current) else {
+        self.type_line_in(self.current, line)
+    }
+
+    fn type_line_in(&mut self, at: usize, line: &str) -> Task<Message> {
+        let Some(tab) = self.tabs.get_mut(at) else {
             return Task::none();
         };
         let bytes = editor::shell_line(line, tab.term.bracketed_paste());
@@ -977,6 +1108,7 @@ impl App {
                 },
                 cwd: cwd.clone(),
                 remote,
+                first: self.account.clone(),
                 saved: saved.map(|s| agent::Saved {
                     profile: s.profile,
                     session_id: s.id,
@@ -1097,7 +1229,7 @@ impl App {
     }
 
     fn palette_view<'a>(&'a self, palette: &'a Palette) -> Element<'a, Message> {
-        let input = text_input("busca una acción, o ssh <host>", &palette.query)
+        let input = text_input(palette.hint, &palette.query)
             .id(Id::new(PALETTE))
             .on_input(Message::Query)
             .on_submit(Message::RunSelected)
@@ -1310,14 +1442,19 @@ impl App {
                 style::MUTED,
             ),
             (None, None) => (
-                "sin sesión · empieza en la pestaña actual".into(),
+                format!("{} · conversación nueva", self.account()),
                 style::MUTED,
             ),
         };
         row![
-            container(text(who).size(style::small()))
-                .padding([1, 8])
-                .style(style::chip(color)),
+            button(
+                container(text(format!("{who} ▾")).size(style::small()))
+                    .padding([1, 8])
+                    .style(style::chip(color)),
+            )
+            .padding(0)
+            .style(style::ghost(color))
+            .on_press(Message::Run(Action::Accounts)),
             button(text("nueva sesión").size(style::small()))
                 .padding([1, 6])
                 .style(style::ghost(style::MUTED))
@@ -1615,6 +1752,7 @@ fn welcome() -> Element<'static, Message> {
                 key("⌘J", "mostrar u ocultar al agente"),
                 key("⌘E", "ver la terminal viva"),
                 key("⌘K", "limpiar la pestaña"),
+                key("⌘U", "elegir o añadir cuenta del agente"),
             ]
             .spacing(6),
         ]

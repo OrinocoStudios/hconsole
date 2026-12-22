@@ -8,8 +8,12 @@ pub enum Action {
     /// Show tab N, counted from zero.
     Tab(usize),
     Ssh(String),
-    /// Move the agent session to this profile.
+    /// Use this account: here now, and in new conversations.
     Profile(String),
+    /// Pick an account from a list (⌘U).
+    Accounts,
+    /// Set up another account for this agent and sign in to it.
+    AddAccount(config::Agent),
     NewSession,
     /// Show or hide the agent's entries in the flow.
     ToggleAgent,

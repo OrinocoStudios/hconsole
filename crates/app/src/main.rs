@@ -105,6 +105,20 @@ struct Tab {
     attached: Option<Attached>,
     /// Feed entries before this one were cleared from this tab's flow.
     since: usize,
+    /// This tab's own agent conversation.
+    chat: Chat,
+}
+
+/// An agent conversation: each tab has its own.
+#[derive(Default)]
+struct Chat {
+    feed: Feed,
+    session: Option<Session>,
+    /// The number of `session`, which its notes carry.
+    generation: u64,
+    /// Permission requests waiting for the user, oldest first.
+    asking: VecDeque<(Ask, Reply)>,
+    busy: bool,
 }
 
 impl Tab {
@@ -151,18 +165,14 @@ struct App {
     /// The terminal area's size, as the view last reported it.
     term_size: Option<iced::Size>,
     next_id: u64,
-    feed: Feed,
     prompt: text_editor::Content,
     /// Commands sent from the editor in terminal mode, for Up and Down.
     history: History,
     /// Where agent threads send their notes, tagged with their generation.
     notify: UnboundedSender<(u64, Note)>,
-    session: Option<Session>,
-    /// Sessions started so far: notes from an older one are dropped.
+    /// Sessions started so far, in every tab: each has its own number, and
+    /// notes from a session that ended are dropped.
     generation: u64,
-    /// Permission requests waiting for the user, oldest first.
-    asking: VecDeque<(Ask, Reply)>,
-    busy: bool,
     mode: Mode,
     /// Whether the agent's cards are shown under the terminal.
     show_agent: bool,
@@ -260,19 +270,19 @@ impl App {
             current: 0,
             term_size: None,
             next_id: 0,
-            feed,
             prompt: text_editor::Content::new(),
             history: History::default(),
             notify,
-            session: None,
             generation: 0,
-            asking: VecDeque::new(),
-            busy: false,
             mode: Mode::default(),
             show_agent,
             palette: None,
         };
         app.open(Target::Local);
+        // What went wrong at start shows in the first tab.
+        if let Some(tab) = app.tabs.first_mut() {
+            tab.chat.feed = feed;
+        }
         let notes = Task::run(notes, |(generation, note)| Message::Agent(generation, note));
         (app, Task::batch([notes, operation::focus(Id::new(EDITOR))]))
     }
@@ -316,6 +326,7 @@ impl App {
                     shown: false,
                     attached: None,
                     since: 0,
+                    chat: Chat::default(),
                 });
                 self.select(self.tabs.len() - 1);
             }
@@ -344,8 +355,8 @@ impl App {
                 if let iced_term::BackendCommand::Resize(Some(size), _) = &cmd {
                     self.term_size = Some(*size);
                 }
-                let after = self.feed.entries.len();
                 let tab = &mut self.tabs[at];
+                let after = tab.chat.feed.entries.len();
                 let action = tab.term.handle(iced_term::Command::ProxyToBackend(cmd));
                 let state = tab.term.take_shell_state();
                 tab.finished += state.blocks.len() as u64;
@@ -421,12 +432,17 @@ impl App {
                 }
             }
             Message::Agent(generation, note) => {
-                if generation == self.generation {
-                    self.on_note(note);
+                let owner = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.chat.session.is_some() && t.chat.generation == generation);
+                if let Some(at) = owner {
+                    self.on_note(at, note);
                 }
             }
             Message::Answer(choice) => {
-                if let Some((_, reply)) = self.asking.pop_front() {
+                let ask = self.chat_mut().and_then(|c| c.asking.pop_front());
+                if let Some((_, reply)) = ask {
                     reply.send(choice);
                 }
             }
@@ -465,10 +481,25 @@ impl App {
     }
 
     fn new_session(&mut self) {
-        self.session = None;
-        self.asking.clear();
-        self.busy = false;
-        self.feed.notice("nueva sesión");
+        if let Some(chat) = self.chat_mut() {
+            chat.session = None;
+            chat.asking.clear();
+            chat.busy = false;
+            chat.feed.notice("nueva sesión");
+        }
+    }
+
+    /// The current tab's agent conversation.
+    fn chat(&self) -> Option<&Chat> {
+        self.tabs.get(self.current).map(|t| &t.chat)
+    }
+
+    fn chat_mut(&mut self) -> Option<&mut Chat> {
+        self.tabs.get_mut(self.current).map(|t| &mut t.chat)
+    }
+
+    fn busy(&self) -> bool {
+        self.chat().is_some_and(|c| c.busy)
     }
 
     fn open_palette(&mut self) -> Task<Message> {
@@ -521,9 +552,8 @@ impl App {
                 }
             }
             Action::Clear => {
-                let entries = self.feed.entries.len();
                 if let Some(tab) = self.tabs.get_mut(self.current) {
-                    tab.clear(entries);
+                    tab.clear(tab.chat.feed.entries.len());
                 }
             }
             Action::Tab(_) | Action::Palette => {}
@@ -556,21 +586,23 @@ impl App {
 
     /// A notice the user must see, so the agent area opens to show it.
     fn notice(&mut self, text: impl Into<String>) {
-        self.feed.notice(text);
+        if let Some(chat) = self.chat_mut() {
+            chat.feed.notice(text);
+        }
         self.show_agent = true;
     }
 
     /// Whether the agent is busy, so the editor's agent mode waits.
     fn locked(&self) -> bool {
-        self.mode == Mode::Agent && self.busy
+        self.mode == Mode::Agent && self.busy()
     }
 
     fn switch(&mut self, profile: String) {
-        if self.busy {
+        if self.busy() {
             self.notice("el agente está ocupado: cambia cuando termine");
             return;
         }
-        self.feed.user(&format!("/cambiar {profile}"));
+        self.user(&format!("/cambiar {profile}"));
         self.ask(Command::Switch(profile));
     }
 
@@ -595,11 +627,11 @@ impl App {
             Submit::Nothing => return Task::none(),
             Submit::Prompt(text) => match attached {
                 Some(attached) => {
-                    self.feed.user(&format!("📎 {} · {text}", attached.label));
+                    self.user(&format!("📎 {} · {text}", attached.label));
                     Command::Prompt(attached.prompt(&text))
                 }
                 None => {
-                    self.feed.user(&text);
+                    self.user(&text);
                     Command::Prompt(text)
                 }
             },
@@ -736,20 +768,33 @@ impl App {
         }
     }
 
-    /// Sends `command` to the agent session, starting one if needed.
-    fn ask(&mut self, command: Command) {
-        self.busy = true;
-        self.show_agent = true;
-        let _ = self.session().commands.send(command);
+    /// What the user said, in the current tab's conversation.
+    fn user(&mut self, text: &str) {
+        if let Some(chat) = self.chat_mut() {
+            chat.feed.user(text);
+        }
     }
 
-    /// The running session, started on the current tab's host if there is none.
-    fn session(&mut self) -> &Session {
-        if self.session.is_none() {
-            let target = self
-                .tabs
-                .get(self.current)
-                .map_or(Target::Local, |t| t.target.clone());
+    /// Sends `command` to the current tab's session, starting one if needed.
+    fn ask(&mut self, command: Command) {
+        self.show_agent = true;
+        if let Some(chat) = self.session() {
+            chat.busy = true;
+            let _ = chat.session.as_ref().map(|s| s.commands.send(command));
+        }
+    }
+
+    /// The current tab's conversation, its session started on the tab's
+    /// host, in the tab's folder, if there is none.
+    fn session(&mut self) -> Option<&mut Chat> {
+        let tab = self.tabs.get(self.current)?;
+        if tab.chat.session.is_none() {
+            let target = tab.target.clone();
+            // The agent starts where this tab's shell is.
+            let cwd = match (&target, &tab.cwd) {
+                (Target::Local, Some(cwd)) => PathBuf::from(cwd),
+                _ => self.home.clone(),
+            };
             let remote = match &target {
                 Target::Local => None,
                 Target::Ssh(host) => Some(Remote {
@@ -765,7 +810,7 @@ impl App {
                     state: self.home.join(".local/state/orinoco-term"),
                     adapters: installed_adapters(),
                 },
-                cwd: self.home.clone(),
+                cwd,
                 remote,
             };
             self.generation += 1;
@@ -774,41 +819,45 @@ impl App {
             let commands = agent::spawn(settings, move |note| {
                 let _ = notify.unbounded_send((generation, note));
             });
-            self.session = Some(Session {
+            let chat = &mut self.tabs[self.current].chat;
+            chat.generation = generation;
+            chat.session = Some(Session {
                 commands,
                 target,
                 profile: None,
             });
         }
-        self.session.as_ref().expect("started above")
+        self.chat_mut()
     }
 
-    fn on_note(&mut self, note: Note) {
+    /// A note from the session of tab `at`.
+    fn on_note(&mut self, at: usize, note: Note) {
+        let chat = &mut self.tabs[at].chat;
+        let set_profile = |chat: &mut Chat, profile: String| {
+            if let Some(session) = &mut chat.session {
+                session.profile = Some(profile);
+            }
+        };
         match note {
-            Note::Started(profile) => self.set_profile(profile),
+            Note::Started(profile) => set_profile(chat, profile),
             Note::Event(event) => {
                 if let acp::driver::Event::Relay { to, .. } = &event {
-                    self.set_profile(to.clone());
+                    set_profile(chat, to.clone());
                 }
-                self.feed.apply(&event);
+                chat.feed.apply(&event);
             }
-            Note::Permission(ask, reply) => self.asking.push_back((ask, reply)),
+            Note::Permission(ask, reply) => chat.asking.push_back((ask, reply)),
             Note::Done(outcome) => {
-                self.busy = false;
+                chat.busy = false;
                 if let Err(e) = outcome {
-                    self.notice(e);
+                    chat.feed.notice(e);
+                    self.show_agent = true;
                     // Failed before it came up: the thread is gone, start afresh next time.
-                    if self.session.as_ref().is_some_and(|s| s.profile.is_none()) {
-                        self.session = None;
+                    if chat.session.as_ref().is_some_and(|s| s.profile.is_none()) {
+                        chat.session = None;
                     }
                 }
             }
-        }
-    }
-
-    fn set_profile(&mut self, profile: String) {
-        if let Some(session) = &mut self.session {
-            session.profile = Some(profile);
         }
     }
 
@@ -947,6 +996,8 @@ impl App {
         let tabs = column(self.tabs.iter().enumerate().map(|(at, tab)| {
             let active = at == self.current;
             let (where_, color) = match (&tab.target, &tab.cwd) {
+                _ if !tab.chat.asking.is_empty() => ("✦ pide permiso".to_owned(), style::AGENT),
+                _ if tab.chat.busy => ("✦ trabajando…".to_owned(), style::AGENT),
                 _ if tab.phase == Phase::Running && !tab.shown => {
                     ("● ejecutando".to_owned(), style::ACCENT)
                 }
@@ -1004,7 +1055,10 @@ impl App {
     /// `None` when there is nothing to show yet.
     fn flow<'a>(&'a self, tab: Option<&'a Tab>) -> Option<Element<'a, Message>> {
         let since = tab.map_or(0, |t| t.since);
-        let entries = match self.feed.entries.get(since..) {
+        let feed = tab
+            .map(|t| t.chat.feed.entries.as_slice())
+            .unwrap_or_default();
+        let entries = match feed.get(since..) {
             Some(entries) if self.show_agent => entries,
             _ => &[],
         };
@@ -1039,7 +1093,7 @@ impl App {
 
     /// The agent's pending permission request, if any.
     fn ask_view(&self) -> Option<Element<'_, Message>> {
-        let (ask, _) = self.asking.front()?;
+        let (ask, _) = self.chat()?.asking.front()?;
         let mut options = row![].spacing(6);
         for (id, label) in &ask.options {
             options = options.push(
@@ -1061,7 +1115,7 @@ impl App {
 
     /// Who the agent is and where it runs, with a way to start afresh.
     fn session_chip(&self) -> Element<'_, Message> {
-        let (who, color) = match &self.session {
+        let (who, color) = match self.chat().and_then(|c| c.session.as_ref()) {
             Some(s) => (
                 format!(
                     "{} · {}",
@@ -1096,7 +1150,7 @@ impl App {
                 style::ACCENT,
                 "comando para la pestaña actual",
             ),
-            Mode::Agent if self.busy => ("✦ agente", style::AGENT, "trabajando…"),
+            Mode::Agent if self.busy() => ("✦ agente", style::AGENT, "trabajando…"),
             Mode::Agent => ("✦ agente", style::AGENT, "pide algo, o /cambiar <perfil>"),
         };
         let chip = button(text(label).size(style::small()).color(color))

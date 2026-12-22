@@ -9,6 +9,7 @@ use std::sync::mpsc::Sender;
 use app::action::Action;
 use app::agent::{self, Ask, Command, Note, Reply, Settings};
 use app::attach::{self, Attached};
+use app::drop;
 use app::editor::{self, History, Mode, Submit};
 use app::feed::{Entry, Feed};
 use app::flow::{self, Segment};
@@ -195,6 +196,10 @@ enum Message {
     History(bool),
     /// A line sent at the prompt had time to get its mark.
     CheckSent(u64),
+    /// A file dropped on the window.
+    Dropped(PathBuf),
+    /// A dropped file reached the SSH host of the tab with this terminal.
+    Uploaded(u64, PathBuf, Result<(), String>),
     /// A click on the block cards: typing goes back to where it belongs.
     Focus,
     /// A button on block `seq` of the current tab.
@@ -391,6 +396,20 @@ impl App {
             Message::Block(seq, action) => return self.on_block(seq, action),
             Message::Detach => self.set_mode(Mode::Agent, None),
             Message::Send => return self.send(),
+            Message::Dropped(path) => return self.dropped(path),
+            Message::Uploaded(id, path, result) => {
+                let Some(at) = self.tabs.iter().position(|t| t.term.id == id) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(()) => {
+                        if let Some(text) = drop::remote_typed(&path) {
+                            self.put(at, &text);
+                        }
+                    }
+                    Err(why) => self.notice(format!("no se pudo subir {}: {why}", path.display())),
+                }
+            }
             Message::CheckSent(id) => {
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.term.id == id) else {
                     return Task::none();
@@ -609,6 +628,58 @@ impl App {
         // silence means zsh waits for more of the line.
         tab.awaiting = true;
         after(SENT_GRACE, Message::CheckSent(tab.term.id))
+    }
+
+    /// A dropped file: its path goes where the input goes. In an SSH tab the
+    /// file is copied to the host first, and the host's path goes instead.
+    fn dropped(&mut self, path: PathBuf) -> Task<Message> {
+        let Some(tab) = self.tabs.get(self.current) else {
+            return Task::none();
+        };
+        let Target::Ssh(host) = &tab.target else {
+            match path.to_str().and_then(drop::typed) {
+                Some(text) => self.put(self.current, &text),
+                None => {
+                    self.notice("ese nombre de archivo tiene caracteres de control: no lo escribo")
+                }
+            }
+            return Task::none();
+        };
+        if drop::remote_typed(&path).is_none() {
+            self.notice("ese nombre de archivo tiene caracteres de control: no lo subo");
+            return Task::none();
+        }
+        let (host, id) = (host.clone(), tab.term.id);
+        self.notice(format!(
+            "subiendo {} a {host}:~/{}…",
+            path.display(),
+            drop::UPLOADS
+        ));
+        let (done, wait) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = drop::upload(&host, &path);
+            let _ = done.send(Message::Uploaded(id, path, result));
+        });
+        Task::future(async move { wait.await.unwrap_or(Message::Focus) })
+    }
+
+    /// Types `text` where tab `at` takes input: the editor while it is the
+    /// input (agent mode, or the shell at its prompt), else the terminal.
+    fn put(&mut self, at: usize, text: &str) {
+        let editor =
+            at == self.current && (self.mode == Mode::Agent || self.tabs[at].hides_terminal());
+        if editor {
+            self.prompt
+                .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                    std::sync::Arc::new(text.to_owned()),
+                )));
+            return;
+        }
+        self.tabs[at]
+            .term
+            .handle(iced_term::Command::ProxyToBackend(
+                iced_term::BackendCommand::Write(text.as_bytes().to_vec()),
+            ));
     }
 
     /// Puts `line` in the editor, the cursor at its end.
@@ -1108,6 +1179,10 @@ impl App {
             .tabs
             .iter()
             .map(|t| t.term.subscription().map(Message::Terminal));
+        let drops = iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::Dropped(path)),
+            _ => None,
+        });
         // Escape and the arrows only matter while the palette is open.
         let escape = self.palette.as_ref().map(|_| {
             iced::event::listen_with(|event, _, _| {
@@ -1126,7 +1201,7 @@ impl App {
                 }
             })
         });
-        Subscription::batch(terms.chain(escape))
+        Subscription::batch(terms.chain(escape).chain([drops]))
     }
 }
 

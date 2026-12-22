@@ -29,9 +29,16 @@ ZDOTDIR=$_ot_dir
 "#;
 
 const ZSHRC: &str = r#"ZDOTDIR=$_ot_user
+# macOS sets HISTFILE from ZDOTDIR before this file: back to the user's.
+[[ $HISTFILE == $_ot_dir/.zsh_history ]] && HISTFILE=$ZDOTDIR/.zsh_history
 [[ -r $ZDOTDIR/.zshrc ]] && source $ZDOTDIR/.zshrc
 # Back to the user's ZDOTDIR: zsh reads their .zlogin, children skip ours.
 [[ $ZDOTDIR == $HOME ]] && unset ZDOTDIR
+# For the editor's completion: the history file, then all that can run.
+{
+  builtin print -r -- "$HISTFILE"
+  builtin print -rl -- ${(k)aliases} ${(k)functions:#_*} ${(k)builtins} ${(k)commands} $reswords
+} >| $_ot_dir/names 2>/dev/null
 unset _ot_dir _ot_user
 
 # Command blocks: A before each prompt, C;<command> as it starts, D;<exit>.
@@ -64,6 +71,9 @@ _ot_preexec() {
 precmd_functions=(_ot_precmd $precmd_functions)
 preexec_functions+=(_ot_preexec)
 "#;
+
+/// The file in the hooks' folder where zsh writes what it can run.
+pub const NAMES: &str = "names";
 
 /// Writes the startup files under `state` and returns their folder.
 pub fn install(state: &Path) -> io::Result<PathBuf> {
@@ -161,6 +171,26 @@ mod tests {
             })
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn zsh_says_what_it_can_run_and_keeps_the_users_history() {
+        let (_state, dir) = hooks();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".zshrc"),
+            "alias mio=ls\nmia() { :; }\n_oculta() { :; }\n",
+        )
+        .unwrap();
+        // As macOS does in /etc/zshrc.
+        zsh(home.path(), &dir, "exit\n");
+        let known = std::fs::read_to_string(dir.join(NAMES)).unwrap();
+        for name in ["mio", "mia", "ls", "cd", "while"] {
+            assert!(known.lines().any(|n| n == name), "{name}");
+        }
+        assert!(!known.lines().any(|n| n == "_oculta"));
+        let history = known.lines().next().unwrap();
+        assert!(!history.starts_with(dir.to_str().unwrap()), "{history}");
     }
 
     #[test]

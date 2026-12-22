@@ -10,6 +10,7 @@ use app::accounts;
 use app::action::Action;
 use app::agent::{self, Ask, Command, Note, Reply, Settings};
 use app::attach::{self, Attached, tilde};
+use app::complete::{self, Found, Known, Place};
 use app::drop;
 use app::editor::{self, History, Mode, Submit};
 use app::feed::{Entry, Feed, worked_remotely};
@@ -204,6 +205,10 @@ struct App {
     prompt: text_editor::Content,
     /// Commands sent from the editor in terminal mode, for Up and Down.
     history: History,
+    /// What the shell can run and what ran most, for completion.
+    known: Known,
+    /// What the word being typed can become, while it is listed.
+    menu: Option<Menu>,
     /// Where agent threads send their notes, tagged with their generation.
     notify: UnboundedSender<(u64, Note)>,
     /// Sessions started so far, in every tab: each has its own number, and
@@ -221,6 +226,16 @@ struct App {
     size: Option<(f32, f32)>,
     /// A save is due.
     saving: bool,
+}
+
+/// The completions listed above the editor. They hold for the text they
+/// were made for: anything that changes it leaves them behind.
+struct Menu {
+    found: Found,
+    selected: usize,
+    /// The line up to the cursor, and the tab, they are for.
+    line: String,
+    tab: usize,
 }
 
 /// The open command palette: what is typed and what it can run.
@@ -266,6 +281,16 @@ enum Message {
     /// Up (true) or Down past the first or last line: the editor shows the
     /// command sent before or after.
     History(bool),
+    /// Tab in terminal mode: complete the word, or go down the list; back
+    /// up with Shift.
+    Complete(bool),
+    /// An arrow in the completion list: down, or up.
+    MenuStep(bool),
+    /// Take the completion on this row, or the one selected.
+    MenuTake(Option<usize>),
+    MenuClose,
+    /// Take the suggestion in grey: all of it, or its first word.
+    Suggested(bool),
     /// A line sent at the prompt had time to get its mark.
     CheckSent(u64),
     /// A file dropped on the window.
@@ -341,6 +366,8 @@ impl App {
             term_size: None,
             next_id: 0,
             prompt: text_editor::Content::new(),
+            known: Known::default(),
+            menu: None,
             history: saved.history.into(),
             notify,
             generation: 0,
@@ -352,6 +379,7 @@ impl App {
             size: saved.size,
             saving: false,
         };
+        app.learn();
         app.set_prompt(&saved.draft);
         for tab in saved.tabs {
             app.restore(tab.checked());
@@ -569,6 +597,8 @@ impl App {
                 let excess = tab.blocks.len().saturating_sub(MAX_BLOCKS);
                 tab.blocks.drain(..excess);
                 tab.cwd = state.cwd.or(tab.cwd.take());
+                // A new shell may know other commands than the last one.
+                let started = tab.phase == Phase::Unknown && state.phase != Phase::Unknown;
                 tab.phase = state.phase;
                 let marked = state.marked;
                 if marked {
@@ -590,6 +620,9 @@ impl App {
                     }
                     return Task::batch([self.close_tab(at), self.save_soon()]);
                 }
+                if started {
+                    self.learn();
+                }
                 if marked {
                     let save = self.save_soon();
                     let tab = &mut self.tabs[at];
@@ -605,7 +638,44 @@ impl App {
                     return save;
                 }
             }
-            Message::Edit(action) => self.prompt.perform(action),
+            Message::Edit(action) => {
+                let listed = self.menu().map(|menu| menu.found.start);
+                let edits = action.is_edit();
+                self.prompt.perform(action);
+                if edits {
+                    self.relist(listed);
+                }
+            }
+            Message::Complete(back) => {
+                if self.menu().is_some() {
+                    self.menu_step(!back);
+                } else if !back {
+                    self.complete();
+                }
+            }
+            Message::MenuStep(down) => self.menu_step(down),
+            Message::MenuTake(at) => {
+                let taken = self.menu().and_then(|menu| {
+                    let text = menu.found.accept(at.unwrap_or(menu.selected))?;
+                    Some((menu.found.start, text))
+                });
+                self.menu = None;
+                if let Some((start, text)) = taken {
+                    self.replace_word(start, &text);
+                }
+                return self.focus_input();
+            }
+            Message::MenuClose => self.menu = None,
+            Message::Suggested(whole) => {
+                let rest = self.suggestion().map(|rest| match whole {
+                    true => rest.to_owned(),
+                    false => complete::first_word(rest).to_owned(),
+                });
+                if let Some(rest) = rest {
+                    let end = self.typed().map_or(0, |(line, _)| line.len());
+                    self.replace_word(end, &rest);
+                }
+            }
             Message::History(back) => {
                 let line = if back {
                     self.history.back(&self.prompt.text())
@@ -982,7 +1052,11 @@ impl App {
         match action {
             Action::Accounts => return self.open_accounts(),
             Action::AddAccount(agent) => self.add_account(agent),
-            Action::NewTab => self.open(Target::Local),
+            // A new tab starts with the agent.
+            Action::NewTab => {
+                self.open(Target::Local);
+                self.set_mode(Mode::Agent, None);
+            }
             Action::CloseTab => return self.close_tab(self.current),
             Action::Tab(at) if at < self.tabs.len() => self.select(at),
             Action::Ssh(host) => self.open(Target::Ssh(host)),
@@ -1062,6 +1136,7 @@ impl App {
         let line = std::mem::take(&mut self.prompt).text();
         if self.mode == Mode::Shell {
             self.history.push(&line);
+            self.known.ran(line.trim_end());
         }
         let attached = self.current_tab_mut().and_then(|t| t.attached.take());
         let submitted = match editor::submit(self.mode, &line) {
@@ -1165,6 +1240,125 @@ impl App {
             .handle(iced_term::Command::ProxyToBackend(
                 iced_term::BackendCommand::Write(text.as_bytes().to_vec()),
             ));
+    }
+
+    /// Reads again what the shell can run and has run.
+    fn learn(&mut self) {
+        if let Some(hooks) = &self.hooks {
+            self.known = Known::read(&hooks.join(shell::NAMES), self.history.entries());
+        }
+    }
+
+    /// In terminal mode with nothing selected, the cursor's line up to the
+    /// cursor, and whether the text ends there.
+    fn typed(&self) -> Option<(String, bool)> {
+        let cursor = self.prompt.cursor();
+        if self.mode != Mode::Shell || cursor.selection.is_some() {
+            return None;
+        }
+        let line = self.prompt.line(cursor.position.line)?;
+        let before = line.text.get(..cursor.position.column)?;
+        let last = cursor.position.line + 1 == self.prompt.line_count();
+        Some((before.to_owned(), last && before.len() == line.text.len()))
+    }
+
+    /// The rest of the most used command that starts with what is typed.
+    fn suggestion(&self) -> Option<&str> {
+        let (line, ends) = self.typed()?;
+        if !ends || self.prompt.line_count() > 1 || self.menu().is_some() {
+            return None;
+        }
+        self.known.suggestion(&line)
+    }
+
+    /// The completion list, if it is still for what is typed.
+    fn menu(&self) -> Option<&Menu> {
+        let menu = self.menu.as_ref()?;
+        let (line, _) = self.typed()?;
+        (menu.tab == self.current && menu.line == line).then_some(menu)
+    }
+
+    /// What the word at the cursor can become.
+    fn find(&self) -> Option<Found> {
+        let (line, _) = self.typed()?;
+        let tab = self.tabs.get(self.current)?;
+        // This Mac's files and commands say nothing about another host.
+        if tab.target != Target::Local {
+            return None;
+        }
+        let place = Place {
+            cwd: tab.cwd.as_deref().map(Path::new),
+            home: &self.home,
+        };
+        complete::complete(&line, &self.known, &place)
+    }
+
+    /// Lists `found`, or closes the list.
+    fn list(&mut self, found: Option<Found>) {
+        self.menu = found.zip(self.typed()).map(|(found, (line, _))| Menu {
+            found,
+            selected: 0,
+            line,
+            tab: self.current,
+        });
+    }
+
+    /// After an edit: `/` at the start lists the most used commands, and a
+    /// list open for the word at `listed` follows what is typed.
+    fn relist(&mut self, listed: Option<usize>) {
+        let line = self.typed().map(|(line, _)| line).unwrap_or_default();
+        let found = Some(self.prompt.line_count())
+            .filter(|lines| *lines == 1)
+            .and_then(|_| complete::most_used(&line, &self.known))
+            .or_else(|| {
+                let start = listed?;
+                self.find().filter(|f| f.start == start && !f.settled())
+            });
+        self.list(found);
+    }
+
+    /// Completes the word at the cursor as far as it is certain, and lists
+    /// what it can become if there is more than one way on.
+    fn complete(&mut self) {
+        let Some(found) = self.find() else {
+            return;
+        };
+        if let ([_], Some(only)) = (found.items.as_slice(), found.accept(0)) {
+            self.replace_word(found.start, &only);
+            return;
+        }
+        if let Some(common) = found.common() {
+            self.replace_word(found.start, &common);
+        }
+        self.list(Some(found));
+    }
+
+    fn menu_step(&mut self, down: bool) {
+        if let Some(menu) = &mut self.menu {
+            menu.selected = palette::step(menu.selected, menu.found.items.len(), down);
+        }
+    }
+
+    /// Puts `text` in place of what goes from column `start` to the cursor.
+    fn replace_word(&mut self, start: usize, text: &str) {
+        let position = self.prompt.cursor().position;
+        // The blank after a completed word may be there already.
+        let blank = self
+            .prompt
+            .line(position.line)
+            .is_some_and(|line| line.text[position.column..].starts_with(' '));
+        let text = if blank { text.trim_end() } else { text };
+        self.prompt.move_to(text_editor::Cursor {
+            position,
+            selection: Some(text_editor::Position {
+                line: position.line,
+                column: start,
+            }),
+        });
+        self.prompt
+            .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                std::sync::Arc::new(text.to_owned()),
+            )));
     }
 
     /// Puts `line` in the editor, the cursor at its end.
@@ -1672,6 +1866,10 @@ impl App {
         let (first, last) = (cursor == 0, cursor + 1 >= self.prompt.line_count());
         let shell = self.mode == Mode::Shell;
         let locked = self.locked();
+        let menu = self.menu();
+        let listing = menu.is_some();
+        let suggestion = self.suggestion();
+        let suggests = suggestion.is_some();
         let mut input = text_editor(&self.prompt)
             .id(Id::new(EDITOR))
             .placeholder(hint)
@@ -1683,7 +1881,31 @@ impl App {
             .key_binding(move |press| {
                 use iced::keyboard::{Key, key::Named};
                 let focused = matches!(press.status, text_editor::Status::Focused { .. });
+                let custom = |message| Some(text_editor::Binding::Custom(message));
+                let held = press.modifiers;
                 match press.key.as_ref() {
+                    Key::Named(Named::Tab) if focused && shell => {
+                        custom(Message::Complete(held.shift()))
+                    }
+                    Key::Named(Named::ArrowUp) if focused && listing => {
+                        custom(Message::MenuStep(false))
+                    }
+                    Key::Named(Named::ArrowDown) if focused && listing => {
+                        custom(Message::MenuStep(true))
+                    }
+                    Key::Named(Named::Enter) if focused && listing && !held.shift() => {
+                        custom(Message::MenuTake(None))
+                    }
+                    Key::Named(Named::Escape) if focused && listing => custom(Message::MenuClose),
+                    Key::Named(Named::ArrowRight) if focused && suggests && !held.shift() => {
+                        custom(Message::Suggested(!held.alt()))
+                    }
+                    Key::Named(Named::End) if focused && suggests && !held.shift() => {
+                        custom(Message::Suggested(true))
+                    }
+                    Key::Character("e" | "f") if focused && suggests && held.control() => {
+                        custom(Message::Suggested(true))
+                    }
                     Key::Named(Named::Enter) if focused && !press.modifiers.shift() => {
                         (!locked).then_some(text_editor::Binding::Custom(Message::Send))
                     }
@@ -1709,7 +1931,7 @@ impl App {
         });
         let line = row![chip]
             .push(attached)
-            .push(input)
+            .push(self.suggesting(input.into(), suggestion))
             .spacing(8)
             .align_y(iced::Alignment::Center);
         // Where the next command runs, as Warp shows it under its input.
@@ -1732,9 +1954,40 @@ impl App {
         status = status.push(space::horizontal()).push(self.session_chip());
         column![
             rule::horizontal(1).style(style::hairline),
-            column![line, status].spacing(6).padding([8, 16]),
+            // The list has its place even when empty: the editor would lose
+            // the focus if it moved in the column.
+            column![
+                column![].push(menu.map(menu_view)),
+                column![line, status].spacing(6),
+            ]
+            .padding([8, 16]),
         ]
         .into()
+    }
+
+    /// The editor's `input` with the suggestion in grey after its text.
+    fn suggesting<'a>(
+        &'a self,
+        input: Element<'a, Message>,
+        suggestion: Option<&'a str>,
+    ) -> Element<'a, Message> {
+        let line = self.typed().map(|(line, _)| line).unwrap_or_default();
+        // Past the editor's width its text wraps, and this would not follow.
+        let width = self.size.map_or(1400.0, |(width, _)| width) - 420.0;
+        let fits = line.chars().count() as f32 * style::size() * 0.6 < width;
+        let ghost = suggestion.filter(|_| fits).map(|rest| {
+            // The typed text again, unseen, puts the rest where it goes.
+            let words: iced::widget::text::Rich<'_, (), Message> = rich_text![
+                span(line).color(Color::TRANSPARENT),
+                span(rest).color(style::MUTED.scale_alpha(0.7)),
+            ]
+            .font(style::mono())
+            .size(style::size())
+            .wrapping(iced::widget::text::Wrapping::None);
+            container(words).padding([6, 4]).clip(true)
+        });
+        // Always a stack, so a suggestion coming or going keeps the focus.
+        stack![input].push(ghost).into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1768,6 +2021,37 @@ impl App {
         });
         Subscription::batch(terms.chain(escape).chain([drops]))
     }
+}
+
+/// The completion list, above the editor's line.
+fn menu_view(menu: &Menu) -> Element<'_, Message> {
+    let items = &menu.found.items;
+    let first = palette::first_shown(menu.selected);
+    let rows = items.iter().enumerate().skip(first).take(palette::SHOWN);
+    let rows = column(rows.map(|(at, item)| {
+        let picked = at == menu.selected;
+        let color = if picked { style::TEXT } else { style::MUTED };
+        let label = text(&item.label)
+            .size(style::small())
+            .font(style::mono())
+            .color(color)
+            .wrapping(iced::widget::text::Wrapping::None);
+        button(label)
+            .width(Length::Fill)
+            .padding([3, 10])
+            .style(style::tab(picked))
+            .on_press(Message::MenuTake(Some(at)))
+            .into()
+    }));
+    let help = format!(
+        "{} de {}   ⇥ ↑↓ elige   ↩ completa   esc cierra",
+        menu.selected + 1,
+        items.len()
+    );
+    column![rows, text(help).size(11).color(style::MUTED)]
+        .spacing(4)
+        .padding(iced::Padding::default().bottom(6))
+        .into()
 }
 
 fn card(entry: &Entry) -> Element<'_, Message> {
@@ -1932,7 +2216,11 @@ fn welcome() -> Element<'static, Message> {
             space::vertical().height(16),
             // Left-aligned in its own column, so keys and words line up.
             column![
-                key("⌘I", "terminal o agente en el editor"),
+                key("⌘I", "agente o terminal en el editor"),
+                key(
+                    "⇥  →  /",
+                    "en la terminal: completar, sugerencia, más usados"
+                ),
                 key("⌘P", "acciones, ssh <host>"),
                 key("⌘T  ⌘W", "abrir y cerrar pestaña"),
                 key("⌘1-9", "ir a una pestaña"),

@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod action;
 pub mod agent;
 pub mod attach;
+pub mod complete;
 pub mod drop;
 pub mod editor;
 pub mod feed;

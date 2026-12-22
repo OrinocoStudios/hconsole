@@ -1,28 +1,63 @@
 //! The git branch a directory is on, read from `.git/HEAD`: no `git` process
 //! on every prompt.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The branch `dir` is on (or a short commit, detached), walking up to the
 /// repository; `None` outside one.
 pub fn branch(dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir(dir)?.join("HEAD")).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref: refs/heads/") {
+        Some(name) => Some(name.to_owned()),
+        None => head.get(..7).map(str::to_owned),
+    }
+}
+
+/// The local branches of the repository `dir` is in, sorted.
+pub fn branches(dir: &Path) -> Vec<String> {
+    let Some(git_dir) = git_dir(dir) else {
+        return Vec::new();
+    };
+    // A worktree keeps its branches in the main git dir.
+    let shared = std::fs::read_to_string(git_dir.join("commondir"))
+        .map_or(git_dir.clone(), |common| git_dir.join(common.trim()));
+    let packed = std::fs::read_to_string(shared.join("packed-refs")).unwrap_or_default();
+    let mut found: Vec<String> = packed
+        .lines()
+        .filter_map(|line| line.split_once(" refs/heads/"))
+        .map(|(_, name)| name.to_owned())
+        .collect();
+    let heads = shared.join("refs/heads");
+    let mut folders = vec![heads.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if let Some(name) = path.strip_prefix(&heads).ok().and_then(Path::to_str) {
+                found.push(name.to_owned());
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The git dir of the repository `dir` is in.
+fn git_dir(dir: &Path) -> Option<PathBuf> {
     let dot_git = dir
         .ancestors()
         .map(|d| d.join(".git"))
         .find(|g| g.exists())?;
     // A worktree's `.git` is a file naming its real git dir.
-    let git_dir = if dot_git.is_file() {
+    if dot_git.is_file() {
         let link = std::fs::read_to_string(&dot_git).ok()?;
         let target = link.trim().strip_prefix("gitdir:")?.trim();
-        dot_git.parent()?.join(target)
+        Some(dot_git.parent()?.join(target))
     } else {
-        dot_git
-    };
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let head = head.trim();
-    match head.strip_prefix("ref: refs/heads/") {
-        Some(name) => Some(name.to_owned()),
-        None => head.get(..7).map(str::to_owned),
+        Some(dot_git)
     }
 }
 

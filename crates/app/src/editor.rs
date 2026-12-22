@@ -4,8 +4,8 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Mode {
-    #[default]
     Shell,
+    #[default]
     Agent,
 }
 

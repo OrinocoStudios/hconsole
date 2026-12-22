@@ -63,7 +63,31 @@ pub fn font_found(family: &str, dirs: &[std::path::PathBuf]) -> bool {
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .flatten()
         .flatten()
-        .any(|entry| squash(&entry.file_name().to_string_lossy()).starts_with(&family))
+        .any(|entry| {
+            // Linux keeps each family in a folder of its own. `file_type`
+            // follows no links, so a loop of them ends here.
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && font_found(&family, &[entry.path()])
+                || squash(&entry.file_name().to_string_lossy()).starts_with(&family)
+        })
+}
+
+/// Where this system keeps its fonts.
+pub fn font_dirs(home: &Path) -> Vec<std::path::PathBuf> {
+    if cfg!(target_os = "macos") {
+        vec![
+            "/System/Library/Fonts".into(),
+            "/Library/Fonts".into(),
+            home.join("Library/Fonts"),
+        ]
+    } else {
+        vec![
+            "/usr/share/fonts".into(),
+            "/usr/local/share/fonts".into(),
+            home.join(".local/share/fonts"),
+            home.join(".fonts"),
+        ]
+    }
 }
 
 /// Program and args a tab runs for `target`, given the user's shell.
@@ -85,6 +109,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("JetBrainsMono-Regular.ttf"), "").unwrap();
         fs::write(dir.path().join("Menlo.ttc"), "").unwrap();
+        fs::create_dir_all(dir.path().join("truetype/hack")).unwrap();
+        fs::write(dir.path().join("truetype/hack/Hack-Regular.ttf"), "").unwrap();
+        assert!(
+            font_found("Hack", &[dir.path().into()]),
+            "in a folder of its own"
+        );
         let dirs = [dir.path().to_path_buf()];
         assert!(font_found("JetBrains Mono", &dirs));
         assert!(font_found("menlo", &dirs));

@@ -50,11 +50,18 @@ pub struct UiConfig {
     pub font_size: f32,
 }
 
+/// On every Mac; elsewhere the app brings its own copy.
+pub const DEFAULT_FONT: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else {
+    "DejaVu Sans Mono"
+};
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             language: lang::Language::default(),
-            font: "Menlo".into(),
+            font: DEFAULT_FONT.into(),
             font_size: 13.0,
         }
     }
@@ -223,7 +230,7 @@ mod tests {
     #[test]
     fn ui_defaults_to_menlo_13() {
         let ui = Config::from_toml("").unwrap().ui;
-        assert_eq!(ui.font, "Menlo");
+        assert_eq!(ui.font, DEFAULT_FONT);
         assert_eq!(ui.size(), 13.0);
     }
 

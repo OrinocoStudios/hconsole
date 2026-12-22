@@ -38,7 +38,7 @@ pub fn set_font(family: &str, size: f32) {
 }
 
 fn look() -> (Font, f32) {
-    *LOOK.get_or_init(|| (Font::with_name("Menlo"), 13.0))
+    *LOOK.get_or_init(|| (Font::with_name(config::DEFAULT_FONT), 13.0))
 }
 
 pub fn mono() -> Font {

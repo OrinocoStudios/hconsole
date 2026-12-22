@@ -1,6 +1,7 @@
 //! What the agent panel shows: the user's prompts, the agent's replies,
 //! its tool calls and notices about relays, built from driver events.
 
+use crate::shortcuts::keys;
 use acp::driver::Event;
 use acp::team::TeamEvent;
 use config::lang::tr;
@@ -107,7 +108,7 @@ impl Feed {
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {
-        self.entries.push(Entry::Notice(text.into()));
+        self.entries.push(Entry::Notice(keys(&text.into())));
     }
 
     /// Follows a helper, on the entry it was given.

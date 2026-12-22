@@ -249,7 +249,9 @@ fn the_remote_command_survives_a_csh_login_shell() {
         .to_str()
         .unwrap()
         .to_owned();
-    for shell in ["/bin/sh", "/bin/csh", "/bin/tcsh"] {
+    // Few Linux systems have a csh.
+    let shells = ["/bin/sh", "/bin/csh", "/bin/tcsh"];
+    for shell in shells.iter().filter(|s| std::path::Path::new(s).exists()) {
         let out = std::process::Command::new(shell)
             .args(["-c", &line])
             .output()

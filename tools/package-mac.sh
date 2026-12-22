@@ -18,17 +18,10 @@ identity=${SIGN_IDENTITY:--}
 cargo build --release -p app -p remote
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$res/adapters/bin"
+mkdir -p "$app/Contents/MacOS" "$res"
 cp target/release/orinoco-term "$app/Contents/MacOS/hconsole"
 cp target/release/orinoco-remote "$app/Contents/MacOS/"
 cp assets/HConsole.icns "$res/"
-
-# The adapters, minus the 650 MB of agents npm brings along.
-cp adapters/package.json adapters/package-lock.json "$res/adapters/"
-npm ci --prefix "$res/adapters" --omit=dev --ignore-scripts --no-fund --no-audit
-rm -rf "$res"/adapters/node_modules/@openai/codex* \
-  "$res"/adapters/node_modules/@anthropic-ai/claude-agent-sdk-* \
-  "$res"/adapters/node_modules/.bin
 
 node=$(node -p process.execPath)
 # Homebrew's links to libraries other Macs do not have.
@@ -36,26 +29,7 @@ if otool -L "$node" | tail -n +2 | grep -vqE '^[[:space:]]+(/usr/lib|/System)/';
   echo "package-mac: $node needs libraries outside macOS; use nodejs.org's" >&2
   exit 1
 fi
-cp "$node" "$res/adapters/node"
-chmod 755 "$res/adapters/node"
-
-wrapper() { # <adapter> <CLI> <variable naming the CLI>
-  cat > "$res/adapters/bin/$1" <<SH
-#!/bin/sh
-here=\$(cd "\$(dirname "\$0")/.." && pwd)
-if [ -z "\${$3:-}" ]; then
-  $3=\$(command -v $2) || {
-    echo "$2 is not installed, or not in your PATH" >&2
-    exit 127
-  }
-  export $3
-fi
-exec "\$here/node" "\$here/node_modules/@agentclientprotocol/$1/dist/index.js" "\$@"
-SH
-  chmod 755 "$res/adapters/bin/$1"
-}
-wrapper claude-agent-acp claude CLAUDE_CODE_EXECUTABLE
-wrapper codex-acp codex CODEX_PATH
+tools/bundle-adapters.sh "$res/adapters"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

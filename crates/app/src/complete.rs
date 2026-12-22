@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::shell::Kind;
 use crate::{git, palette};
 
 /// What the user's own zsh can run, and what they ran.
@@ -24,7 +25,7 @@ impl Known {
     /// `names`: the history file on the first line, then a name per line
     /// (see `shell`). `sent` is what this app's editor ran, oldest first.
     /// What cannot be read is left empty.
-    pub fn read(names: &Path, sent: &[String]) -> Self {
+    pub fn read(names: &Path, shell: Option<Kind>, sent: &[String]) -> Self {
         let text = std::fs::read(names).unwrap_or_default();
         let text = String::from_utf8_lossy(&text);
         let mut lines = text.lines();
@@ -37,7 +38,10 @@ impl Known {
         names.dedup();
         let history = history
             .and_then(|path| std::fs::read(path).ok())
-            .map(|bytes| zsh_history(&bytes))
+            .map(|bytes| match shell {
+                Some(Kind::Bash) => bash_history(&bytes),
+                _ => zsh_history(&bytes),
+            })
             .unwrap_or_default();
         // The same run can be in both: the higher count wins, not the sum.
         let mut used = counted(sent.iter().map(String::as_str));
@@ -120,6 +124,19 @@ fn counted<'a>(oldest_first: impl DoubleEndedIterator<Item = &'a str>) -> Vec<(S
         }
     }
     found
+}
+
+/// The commands of a bash history file, oldest first: one per line, under a
+/// `#<time>` line when `HISTTIMEFORMAT` is set.
+fn bash_history(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|line| {
+            let time = line.strip_prefix('#');
+            !time.is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The one-line commands of a zsh history file, oldest first.
@@ -633,7 +650,7 @@ mod tests {
     /// What is known after running `sent`, oldest first.
     fn ran(sent: &[&str]) -> Known {
         let sent: Vec<String> = sent.iter().map(|s| (*s).to_owned()).collect();
-        Known::read(Path::new("/nonexistent"), &sent)
+        Known::read(Path::new("/nonexistent"), None, &sent)
     }
 
     #[test]
@@ -681,6 +698,13 @@ mod tests {
     }
 
     #[test]
+    fn a_bash_history_loses_its_times_and_keeps_its_accents() {
+        let file = "#1734900000\ngit status\n# a note\necho Ã\nls \\\n".as_bytes();
+        let read = bash_history(file);
+        assert_eq!(read, ["git status", "# a note", "echo Ã", "ls \\"]);
+    }
+
+    #[test]
     fn the_zsh_history_counts_with_what_the_editor_ran() {
         let dir = tempfile::tempdir().unwrap();
         let history = dir.path().join("history");
@@ -692,13 +716,17 @@ mod tests {
         .unwrap();
         let names = dir.path().join("names");
         fs::write(&names, format!("{}\nls\ncat\nls\n", history.display())).unwrap();
-        let known = Known::read(&names, &["ls".into(), "pwd".into()]);
+        let known = Known::read(&names, Some(Kind::Zsh), &["ls".into(), "pwd".into()]);
         assert_eq!(known.names, ["cat", "ls"]);
         let used: Vec<_> = known.used.iter().map(|(c, n)| (c.as_str(), *n)).collect();
         assert_eq!(
             used,
             [("ls", 2), ("pwd", 1), ("echo \u{c9}", 1), ("echo a;b", 1)]
         );
-        assert!(Known::read(&dir.path().join("none"), &[]).names.is_empty());
+        assert!(
+            Known::read(&dir.path().join("none"), None, &[])
+                .names
+                .is_empty()
+        );
     }
 }

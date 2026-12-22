@@ -25,10 +25,11 @@ use app::guard::guard;
 use app::palette::{self, Item};
 use app::past::{self, Resume, Sessions};
 use app::persist::{self, SavedSession, SavedTab, Workspace};
-use app::setup::{Target, font_found, host_session_vars, load_config, tab_command};
-use app::shell;
+use app::setup::{Target, font_dirs, font_found, host_session_vars, load_config, tab_command};
+use app::shell::{self, Kind};
+use app::shortcuts::keys;
 use app::style;
-use config::Config;
+use config::{Config, UiConfig};
 use harness::launch::{Dirs, Remote, installed_adapters};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use iced::widget::{
@@ -73,17 +74,25 @@ fn main() -> iced::Result {
         // SAFETY: no other thread runs yet.
         unsafe { std::env::remove_var(name) };
     }
-    // Opened from the Finder there is no TERM: less and vim would complain.
+    // A desktop launcher sets no TERM, whatever its PATH.
+    let from_desktop = std::env::var_os("TERM").is_none()
+        || finder::is_bare(std::env::var("PATH").ok().as_deref());
+    // Without TERM, less and vim would complain.
     iced_term::setup_env();
-    if finder::is_bare(std::env::var("PATH").ok().as_deref()) {
+    if from_desktop {
         settle_in();
     }
     let (width, height) = persist::load(&workspace_file(&home()))
         .and_then(|w| w.size)
         .filter(|(w, h)| *w >= 480.0 && *h >= 320.0)
         .unwrap_or((1400.0, 860.0));
-    iced::application(App::new, App::update, App::view)
-        .title("HConsole")
+    let app = iced::application(App::new, App::update, App::view);
+    // No font is on every Linux: the default one comes along.
+    #[cfg(target_os = "linux")]
+    let app = app
+        .font(include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf").as_slice())
+        .font(include_bytes!("../../../assets/fonts/DejaVuSansMono-Bold.ttf").as_slice());
+    app.title("HConsole")
         .window(window::Settings {
             size: Size { width, height },
             // The tabs sit in the title bar, beside the traffic lights.
@@ -92,6 +101,12 @@ fn main() -> iced::Result {
                 title_hidden: true,
                 titlebar_transparent: true,
                 fullsize_content_view: true,
+            },
+            // Tells the desktop which launcher, and so which icon, it is.
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "hconsole".into(),
+                ..Default::default()
             },
             // Closing saves the state first.
             exit_on_close_request: false,
@@ -102,7 +117,7 @@ fn main() -> iced::Result {
         .run()
 }
 
-/// Opened from the Finder: takes on what a terminal would have passed down.
+/// Opened from the desktop: takes on what a terminal would have passed down.
 fn settle_in() {
     let _ = std::env::set_current_dir(home());
     if ["LC_ALL", "LC_CTYPE", "LANG"]
@@ -119,7 +134,13 @@ fn settle_in() {
 }
 
 fn user_shell() -> String {
-    std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
+    std::env::var("SHELL").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") {
+            "/bin/zsh".into()
+        } else {
+            "/bin/bash".into()
+        }
+    })
 }
 
 /// The user's home folder.
@@ -419,13 +440,8 @@ impl App {
             feed.notice(format!("config: {warning}"));
         }
         style::set_font(&config.ui.font, config.ui.size());
-        let font_dirs = [
-            PathBuf::from("/System/Library/Fonts"),
-            PathBuf::from("/System/Library/Fonts/Supplemental"),
-            PathBuf::from("/Library/Fonts"),
-            home.join("Library/Fonts"),
-        ];
-        if !font_found(&config.ui.font, &font_dirs) {
+        let font_dirs = font_dirs(&home);
+        if config.ui.font != UiConfig::default().font && !font_found(&config.ui.font, &font_dirs) {
             feed.notice(say!(
                 "config: font “{}” not found: using a system one",
                 "config: no encuentro la fuente «{}»: se usa otra del sistema",
@@ -435,8 +451,8 @@ impl App {
         let hooks = shell::install(&home.join(STATE))
             .map_err(|e| {
                 feed.notice(say!(
-                    "no blocks, zsh marks failed: {e}",
-                    "bloques sin marcas de zsh: {e}"
+                    "no blocks, shell marks failed: {e}",
+                    "bloques sin marcas del shell: {e}"
                 ))
             })
             .ok();
@@ -569,18 +585,16 @@ impl App {
     /// Opens a tab, its shell in `cwd` or else at home. Says whether it could.
     fn open_in(&mut self, target: Target, cwd: Option<&str>) -> bool {
         let (program, args) = tab_command(&target, &self.shell);
-        let env = self
-            .hooks
-            .as_deref()
-            .map(|hooks| shell::env(&target, &self.shell, hooks, self.user_zdotdir.clone()))
-            .unwrap_or_default();
+        let hooked = self.hooks.as_deref().and_then(|hooks| {
+            shell::hooked(&target, &self.shell, hooks, self.user_zdotdir.clone())
+        });
         let settings = iced_term::settings::Settings {
             backend: iced_term::settings::BackendSettings {
                 // Only a shell given the hooks prints marks worth recording.
-                marks: !env.is_empty(),
-                env,
+                marks: hooked.is_some(),
+                env: hooked.as_ref().map(|h| h.env.clone()).unwrap_or_default(),
                 program,
-                args,
+                args: hooked.map_or(args, |h| h.args),
                 working_directory: Some(cwd.map_or_else(|| self.home.clone(), PathBuf::from)),
             },
             font: iced_term::settings::FontSettings {
@@ -1283,7 +1297,7 @@ impl App {
             "sign in to “{name}” in this tab, then choose it with ⌘U",
             "inicia sesión en «{name}» en esta pestaña; después elígela con ⌘U"
         ));
-        if self.hooks.is_some() && self.shell.ends_with("zsh") {
+        if self.hooks.is_some() && Kind::of(&self.shell).is_some() {
             self.tabs.last_mut().expect("just opened").at_start = Some(command);
         } else {
             // No mark says when this shell is ready: it reads this then.
@@ -1669,7 +1683,11 @@ impl App {
     /// Reads again what the shell can run and has run.
     fn learn(&mut self) {
         if let Some(hooks) = &self.hooks {
-            self.known = Known::read(&hooks.join(shell::NAMES), self.history.entries());
+            self.known = Known::read(
+                &hooks.join(shell::NAMES),
+                Kind::of(&self.shell),
+                self.history.entries(),
+            );
         }
     }
 
@@ -2120,7 +2138,7 @@ impl App {
     fn title_bar(&self) -> Element<'_, Message> {
         let bar = row![
             mouse_area(space::horizontal().height(Length::Fill)).on_press(Message::DragWindow),
-            button(text(tr("⌘P actions", "⌘P acciones")).size(style::small()))
+            button(text(keys(tr("⌘P actions", "⌘P acciones"))).size(style::small()))
                 .padding([3, 10])
                 .style(style::ghost(style::MUTED))
                 .on_press(Message::Run(Action::Palette)),
@@ -2239,7 +2257,7 @@ impl App {
             (Target::Local, None) => ("local".to_owned(), style::MUTED),
         };
         let key = if at < 9 {
-            format!("⌘{}", at + 1)
+            keys(&format!("⌘{}", at + 1))
         } else {
             String::new()
         };
@@ -2838,13 +2856,13 @@ fn block_card(seq: u64, block: &Block, home: &Path) -> Element<'static, Message>
 
 /// What an empty tab shows: the app's name and its keys.
 fn welcome() -> Element<'static, Message> {
-    let key = |keys: &'static str, what: &'static str| {
+    let key = |held: &'static str, what: &'static str| {
         row![
-            text(keys)
+            text(keys(held))
                 .size(style::small())
                 .font(style::mono())
                 .color(style::ACCENT)
-                .width(80),
+                .width(if cfg!(target_os = "macos") { 80 } else { 210 }),
             text(what).size(style::small()).color(style::MUTED),
         ]
         .spacing(12)

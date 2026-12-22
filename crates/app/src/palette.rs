@@ -5,6 +5,7 @@ use config::Agent;
 
 use crate::accounts::Account;
 pub use crate::action::Action;
+use crate::groups::{Group, GroupId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -17,6 +18,7 @@ pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
     let item = |label: String, action| Item { label, action };
     let mut items = vec![
         item("Nueva pestaña local".into(), Action::NewTab),
+        item("Renombrar o agrupar la pestaña".into(), Action::TabMenu),
         item("Nueva sesión de agente".into(), Action::NewSession),
         item("Sesiones pasadas del agente".into(), Action::Past),
         item(
@@ -38,6 +40,47 @@ pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
             .map(|p| item(format!("Agente: cambiar a {p}"), Action::Profile(p.clone()))),
     );
     items
+}
+
+/// What can be done with a tab in group `own`.
+pub fn tab_menu(groups: &[Group], own: Option<GroupId>) -> Vec<Item> {
+    let item = |label: String, action| Item { label, action };
+    let mut items = vec![
+        item("Renombrar la pestaña".into(), Action::RenameTab),
+        item("Nuevo grupo con esta pestaña".into(), Action::NewGroup),
+    ];
+    items.extend(
+        groups
+            .iter()
+            .filter(|g| Some(g.id) != own)
+            .map(|g| item(format!("Mover a «{}»", g.name), Action::MoveTo(Some(g.id)))),
+    );
+    if let Some(group) = groups.iter().find(|g| Some(g.id) == own) {
+        items.push(item(
+            format!("Sacar de «{}»", group.name),
+            Action::MoveTo(None),
+        ));
+        items.extend(group_menu(group));
+    }
+    items.push(item("Cerrar la pestaña".into(), Action::CloseTab));
+    items
+}
+
+/// What can be done with a group.
+pub fn group_menu(group: &Group) -> Vec<Item> {
+    let item = |verb: &str, action| Item {
+        label: format!("{verb} «{}»", group.name),
+        action,
+    };
+    vec![
+        item("Renombrar el grupo", Action::RenameGroup(group.id)),
+        item("Nueva pestaña en", Action::TabIn(group.id)),
+        item(
+            if group.folded { "Desplegar" } else { "Plegar" },
+            Action::Fold(group.id),
+        ),
+        item("Deshacer el grupo", Action::Ungroup(group.id)),
+    ]
 }
 
 /// The account list: `active` first and marked, then how to add another.
@@ -274,6 +317,27 @@ mod tests {
     fn ssh_and_a_known_host_does_not_offer_it_twice() {
         let found = search(&all(), "ssh homelab");
         assert_eq!(labels(&found), ["SSH: homelab"]);
+    }
+
+    #[test]
+    fn a_tab_can_go_to_the_other_groups_and_leave_its_own() {
+        let group = |id, name: &str| Group {
+            id,
+            name: name.into(),
+            folded: false,
+        };
+        let groups = [group(1, "api"), group(2, "web")];
+        let labels = |own| {
+            let items = tab_menu(&groups, own);
+            items.into_iter().map(|i| i.label).collect::<Vec<_>>()
+        };
+        let alone = labels(None);
+        assert!(alone.contains(&"Mover a «api»".into()) && alone.contains(&"Mover a «web»".into()));
+        assert!(!alone.iter().any(|l| l.starts_with("Sacar")));
+        let grouped = labels(Some(1));
+        assert!(grouped.contains(&"Sacar de «api»".into()));
+        assert!(grouped.contains(&"Deshacer el grupo «api»".into()));
+        assert!(!grouped.contains(&"Mover a «api»".into()));
     }
 
     #[test]

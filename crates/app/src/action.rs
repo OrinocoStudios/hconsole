@@ -1,6 +1,8 @@
 //! Everything the window can do. Shortcuts, the palette and the buttons all
 //! produce an [`Action`], and one place in the app runs it.
 
+use crate::groups::GroupId;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     NewTab,
@@ -8,6 +10,20 @@ pub enum Action {
     /// Show tab N, counted from zero.
     Tab(usize),
     Ssh(String),
+    /// Name the current tab, or group it: a list of what can be done (⌘G).
+    TabMenu,
+    RenameTab,
+    /// Put the current tab in a new group.
+    NewGroup,
+    /// Move the current tab to this group, or out of any.
+    MoveTo(Option<GroupId>),
+    /// Open a tab in this group.
+    TabIn(GroupId),
+    RenameGroup(GroupId),
+    /// Hide the group's tabs, or show them.
+    Fold(GroupId),
+    /// Dissolve the group; its tabs stay.
+    Ungroup(GroupId),
     /// Use this account: here now, and in new conversations.
     Profile(String),
     /// Pick an account from a list (⌘U).

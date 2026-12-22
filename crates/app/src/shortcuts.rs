@@ -21,6 +21,7 @@ pub fn shortcut(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<A
         'j' => Some(Action::ToggleAgent),
         'e' => Some(Action::ShowTerminal),
         'k' => Some(Action::Clear),
+        'g' => Some(Action::TabMenu),
         'u' => Some(Action::Accounts),
         'y' => Some(Action::Past),
         digit @ '1'..='9' => Some(Action::Tab(digit as usize - '1' as usize)),

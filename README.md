@@ -55,7 +55,15 @@ font_size = 13              # 9–24
 
 ⌘I terminal/agente · ⌘P acciones (↑/↓ eligen, ↩ ejecuta; p. ej. `ssh <host>`) ·
 ⌘T pestaña · ⌘1-9 ir · ⌘W cerrar · ⌘K o `clear` limpiar · ⌘J mostrar/ocultar
-agente · ⌘E ver terminal · ⌘U cuentas · ⌘Y sesiones pasadas.
+agente · ⌘E ver terminal · ⌘U cuentas · ⌘Y sesiones pasadas ·
+⌘G nombre y grupo de la pestaña.
+
+En modo terminal, → acepta la sugerencia en gris (⌥→, una palabra), ⇥ completa
+comandos, archivos, ramas de git, scripts y hosts SSH, y `/` lista los comandos
+más usados. Las sugerencias salen del historial de zsh.
+
+Doble clic en una pestaña la renombra; sin nombre vuelve al de su carpeta. Un
+clic en un grupo lo pliega. Clic derecho o ⌘G: agrupar, mover, renombrar.
 En el editor: ↩ envía, ⇧↩ nueva línea, ↑/↓ historial de comandos.
 En el agente, `/cambiar <perfil>` mueve la sesión a otro perfil.
 Arrastra la ventana desde la barra de arriba.

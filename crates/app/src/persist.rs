@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::Mode;
 use crate::feed::{Entry, Feed, settled};
+use crate::groups::{Group, GroupId};
 use crate::setup::Target;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,11 +33,17 @@ pub struct Workspace {
     /// The SSH host of each agent session that worked on one, by its id:
     /// opened again it must not run its tools here.
     pub hosts: BTreeMap<String, String>,
+    pub groups: Vec<Group>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedTab {
     pub target: Target,
+    /// The name the user gave it.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub group: Option<GroupId>,
     /// The shell's folder: the tab opens there again.
     pub cwd: Option<String>,
     /// Each block with how many feed entries came before it.
@@ -158,10 +165,17 @@ mod tests {
             size: Some((1200.0, 800.0)),
             account: Some("claude-2".into()),
             hosts: BTreeMap::from([("s-2".into(), "homelab".into())]),
+            groups: vec![Group {
+                id: 1,
+                name: "trabajo".into(),
+                folded: true,
+            }],
             current: 1,
             tabs: vec![
                 SavedTab {
                     target: Target::Local,
+                    name: Some("api".into()),
+                    group: Some(1),
                     cwd: Some("/tmp".into()),
                     blocks: vec![(
                         1,
@@ -186,6 +200,8 @@ mod tests {
                 },
                 SavedTab {
                     target: Target::Ssh("homelab".into()),
+                    name: None,
+                    group: None,
                     cwd: None,
                     blocks: Vec::new(),
                     finished: 0,

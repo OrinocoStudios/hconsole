@@ -1,4 +1,4 @@
-//! The orinoco-term window: tabs on top, the terminal, the agent's cards
+//! The orinoco-term window: tabs in a sidebar, the terminal, the agent's cards
 //! below it and one editor at the bottom that types into the terminal or
 //! talks to the agent (⌘I switches). `/cambiar <perfil>` moves the session.
 
@@ -16,6 +16,7 @@ use app::editor::{self, History, Mode, Submit};
 use app::feed::{Entry, Feed, worked_remotely};
 use app::flow::{self, Segment};
 use app::git;
+use app::groups::{self, Group, GroupId};
 use app::guard::guard;
 use app::palette::{self, Item};
 use app::past::{self, Resume, Sessions};
@@ -35,6 +36,7 @@ use iced_term::blocks::{Ansi, Block, NamedColor, Phase, Run};
 
 const EDITOR: &str = "editor";
 const PALETTE: &str = "palette";
+const RENAME: &str = "rename";
 /// Where the app keeps its own files, under the user's home.
 const STATE: &str = ".local/state/orinoco-term";
 /// An SSH tab opened with the app whose `ssh` ends this soon never connected.
@@ -107,6 +109,9 @@ fn workspace_file(home: &Path) -> PathBuf {
 
 struct Tab {
     target: Target,
+    /// The name the user gave it, instead of its folder's or host's.
+    name: Option<String>,
+    group: Option<GroupId>,
     term: iced_term::Terminal,
     /// Commands the shell finished, oldest first, each with how many feed
     /// entries came before it: that places it in the flow.
@@ -199,6 +204,12 @@ struct App {
     /// Saved tabs whose shell would not start: kept for the next run.
     unopened: Vec<SavedTab>,
     current: usize,
+    /// The groups tabs are in; one without tabs is gone.
+    groups: Vec<Group>,
+    /// The name being typed in the sidebar.
+    renaming: Option<Renaming>,
+    /// The tab pressed last in the sidebar, for a double click.
+    pressed: Option<(u64, std::time::Instant)>,
     /// The terminal area's size, as the view last reported it.
     term_size: Option<iced::Size>,
     next_id: u64,
@@ -227,6 +238,21 @@ struct App {
     /// A save is due.
     saving: bool,
 }
+
+/// What a name being typed is for: a tab, by its terminal, or a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    Tab(u64),
+    Group(GroupId),
+}
+
+struct Renaming {
+    what: Named,
+    name: String,
+}
+
+/// Two presses on a tab within this time rename it.
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// The completions listed above the editor. They hold for the text they
 /// were made for: anything that changes it leaves them behind.
@@ -289,6 +315,15 @@ enum Message {
     /// Take the completion on this row, or the one selected.
     MenuTake(Option<usize>),
     MenuClose,
+    /// A press on a tab of the sidebar.
+    TabPressed(usize),
+    /// A right press: what can be done with that tab, or group.
+    TabMenu(usize),
+    GroupMenu(GroupId),
+    /// The name being typed for a tab or a group.
+    Name(String),
+    /// Keep that name, or the one it had.
+    Named(bool),
     /// Take the suggestion in grey: all of it, or its first word.
     Suggested(bool),
     /// A line sent at the prompt had time to get its mark.
@@ -363,6 +398,9 @@ impl App {
             tabs: Vec::new(),
             unopened: Vec::new(),
             current: 0,
+            groups: saved.groups,
+            renaming: None,
+            pressed: None,
             term_size: None,
             next_id: 0,
             prompt: text_editor::Content::new(),
@@ -388,6 +426,7 @@ impl App {
             app.open(Target::Local);
         }
         app.select(saved.current.min(app.tabs.len().saturating_sub(1)));
+        app.gather();
         // What went wrong at start shows in the tab in front.
         if let Some(chat) = app.chat_mut() {
             chat.feed.entries.append(&mut feed.entries);
@@ -414,7 +453,12 @@ impl App {
         if let (Target::Ssh(host), Some(session)) = (&saved.target, &saved.session) {
             self.hosts.insert(session.id.clone(), host.clone());
         }
+        let grouped = saved
+            .group
+            .filter(|id| self.groups.iter().any(|g| g.id == *id));
         let tab = self.tabs.last_mut().expect("just opened");
+        tab.name = saved.name;
+        tab.group = grouped;
         tab.branch = cwd.as_deref().and_then(|cwd| git::branch(Path::new(cwd)));
         tab.cwd = cwd;
         tab.reopened = matches!(tab.target, Target::Ssh(_)).then(std::time::Instant::now);
@@ -434,6 +478,8 @@ impl App {
     fn workspace(&self) -> Workspace {
         let tabs = self.tabs.iter().map(|tab| SavedTab {
             target: tab.target.clone(),
+            name: tab.name.clone(),
+            group: tab.group,
             cwd: tab.cwd.clone(),
             blocks: tab.blocks.clone(),
             finished: tab.finished,
@@ -452,6 +498,7 @@ impl App {
             size: self.size,
             account: self.account.clone(),
             hosts: self.hosts.clone(),
+            groups: self.groups.clone(),
         }
     }
 
@@ -492,6 +539,8 @@ impl App {
                 self.next_id += 1;
                 self.tabs.push(Tab {
                     target,
+                    name: None,
+                    group: None,
                     term,
                     blocks: Vec::new(),
                     finished: 0,
@@ -639,6 +688,8 @@ impl App {
                 }
             }
             Message::Edit(action) => {
+                // Typing here again: the name in the sidebar is done.
+                self.rename(true);
                 let listed = self.menu().map(|menu| menu.found.start);
                 let edits = action.is_edit();
                 self.prompt.perform(action);
@@ -666,6 +717,38 @@ impl App {
                 return self.focus_input();
             }
             Message::MenuClose => self.menu = None,
+            Message::TabPressed(at) => {
+                let Some(id) = self.tabs.get(at).map(|t| t.term.id) else {
+                    return Task::none();
+                };
+                let double = self
+                    .pressed
+                    .replace((id, std::time::Instant::now()))
+                    .is_some_and(|(last, when)| last == id && when.elapsed() < DOUBLE_CLICK);
+                return self.run(if double {
+                    Action::RenameTab
+                } else {
+                    Action::Tab(at)
+                });
+            }
+            Message::TabMenu(at) => {
+                self.select(at.min(self.tabs.len().saturating_sub(1)));
+                return self.run(Action::TabMenu);
+            }
+            Message::GroupMenu(id) => {
+                let menu = self.group(id).map(palette::group_menu);
+                self.rename(true);
+                return self.show_palette("qué hago con el grupo", menu.unwrap_or_default());
+            }
+            Message::Name(name) => {
+                if let Some(renaming) = &mut self.renaming {
+                    renaming.name = name;
+                }
+            }
+            Message::Named(keep) => {
+                self.rename(keep);
+                return self.focus_input();
+            }
             Message::Suggested(whole) => {
                 let rest = self.suggestion().map(|rest| match whole {
                     true => rest.to_owned(),
@@ -1042,8 +1125,91 @@ impl App {
         operation::focus(Id::new(EDITOR))
     }
 
+    fn group(&self, id: GroupId) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    /// Lets the user type the name of `what`, starting from the one it has.
+    fn start_renaming(&mut self, what: Named) -> Task<Message> {
+        let name = match what {
+            Named::Group(id) => self.group(id).map(|g| g.name.clone()),
+            Named::Tab(id) => {
+                let tab = self.tabs.iter().find(|t| t.term.id == id);
+                tab.map(|t| self.tab_title(t))
+            }
+        };
+        let Some(name) = name else {
+            return Task::none();
+        };
+        self.renaming = Some(Renaming { what, name });
+        Task::batch([
+            operation::focus(Id::new(RENAME)),
+            operation::select_all(Id::new(RENAME)),
+        ])
+    }
+
+    /// Ends the renaming, if any; `keep` gives the name typed. A tab left
+    /// blank goes back to its automatic name, a group keeps its own.
+    fn rename(&mut self, keep: bool) {
+        let Some(Renaming { what, name }) = self.renaming.take().filter(|_| keep) else {
+            return;
+        };
+        let name = groups::named(&name);
+        match what {
+            Named::Tab(id) => {
+                let Some(at) = self.tabs.iter().position(|t| t.term.id == id) else {
+                    return;
+                };
+                // Unchanged, the automatic name still follows the folder.
+                if name.as_deref() != Some(self.tab_title(&self.tabs[at]).as_str()) {
+                    self.tabs[at].name = name;
+                }
+            }
+            Named::Group(id) => {
+                let group = self.groups.iter_mut().find(|g| g.id == id);
+                if let Some((group, name)) = group.zip(name) {
+                    group.name = name;
+                }
+            }
+        }
+    }
+
+    /// Moves the current tab to group `to`, or out of any.
+    fn move_to(&mut self, to: Option<GroupId>) {
+        if self.current >= self.tabs.len() {
+            return;
+        }
+        let of: Vec<_> = self.tabs.iter().map(|t| t.group).collect();
+        let at = groups::place(&of, self.current, to);
+        let mut tab = self.tabs.remove(self.current);
+        tab.group = to;
+        self.tabs.insert(at, tab);
+        self.current = at;
+        self.drop_empty_groups();
+    }
+
+    /// Puts each group's tabs together, the current one still in front.
+    fn gather(&mut self) {
+        let of: Vec<_> = self.tabs.iter().map(|t| t.group).collect();
+        let order = groups::gathered(&of);
+        self.current = order.iter().position(|at| *at == self.current).unwrap_or(0);
+        let mut tabs: Vec<_> = self.tabs.drain(..).map(Some).collect();
+        self.tabs = order.iter().filter_map(|at| tabs[*at].take()).collect();
+        self.drop_empty_groups();
+    }
+
+    fn drop_empty_groups(&mut self) {
+        let (tabs, unopened) = (&self.tabs, &self.unopened);
+        self.groups.retain(|g| {
+            tabs.iter().any(|t| t.group == Some(g.id))
+                || unopened.iter().any(|t| t.group == Some(g.id))
+        });
+    }
+
     /// Runs what a shortcut, the palette or a button asked for.
     fn run(&mut self, action: Action) -> Task<Message> {
+        // Doing anything else keeps the name typed so far.
+        self.rename(true);
         if action == Action::Palette && self.palette.is_none() {
             return self.open_palette();
         }
@@ -1056,6 +1222,45 @@ impl App {
             Action::NewTab => {
                 self.open(Target::Local);
                 self.set_mode(Mode::Agent, None);
+            }
+            Action::TabMenu => {
+                let own = self.tabs.get(self.current).and_then(|t| t.group);
+                let menu = palette::tab_menu(&self.groups, own);
+                return self.show_palette("qué hago con la pestaña", menu);
+            }
+            Action::RenameTab => {
+                if let Some(id) = self.tabs.get(self.current).map(|t| t.term.id) {
+                    return self.start_renaming(Named::Tab(id));
+                }
+            }
+            Action::NewGroup => {
+                let group = groups::fresh(&self.groups);
+                let id = group.id;
+                self.groups.push(group);
+                self.move_to(Some(id));
+                return self.start_renaming(Named::Group(id));
+            }
+            Action::MoveTo(to) => self.move_to(to),
+            Action::TabIn(id) => {
+                if self.open_in(Target::Local, None) {
+                    self.set_mode(Mode::Agent, None);
+                    self.move_to(Some(id));
+                }
+            }
+            Action::RenameGroup(id) => return self.start_renaming(Named::Group(id)),
+            Action::Fold(id) => {
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+                    group.folded = !group.folded;
+                }
+            }
+            Action::Ungroup(id) => {
+                for tab in self.tabs.iter_mut().filter(|t| t.group == Some(id)) {
+                    tab.group = None;
+                }
+                for tab in self.unopened.iter_mut().filter(|t| t.group == Some(id)) {
+                    tab.group = None;
+                }
+                self.drop_empty_groups();
             }
             Action::CloseTab => return self.close_tab(self.current),
             Action::Tab(at) if at < self.tabs.len() => self.select(at),
@@ -1087,6 +1292,14 @@ impl App {
     /// Typing follows the shell: the editor at the prompt, the terminal
     /// while a command runs (Ctrl-C, passwords) or when it shows anyway.
     fn focus_input(&self) -> Task<Message> {
+        // A command ending in the tab does not take the keyboard from a name
+        // or a search being typed.
+        if self.renaming.is_some() {
+            return operation::focus(Id::new(RENAME));
+        }
+        if self.palette.is_some() {
+            return operation::focus(Id::new(PALETTE));
+        }
         match self.tabs.get(self.current) {
             Some(tab) if tab.phase == Phase::Running || tab.waiting || tab.shown => {
                 operation::focus(tab.term.widget_id().clone())
@@ -1099,10 +1312,15 @@ impl App {
     fn close_tab(&mut self, at: usize) -> Task<Message> {
         if at < self.tabs.len() {
             self.tabs.remove(at);
+            // The tab in front stays there when one before it goes.
+            if at < self.current {
+                self.current -= 1;
+            }
         }
         if self.tabs.is_empty() {
             return Task::done(Message::CloseWindow);
         }
+        self.drop_empty_groups();
         self.select(self.current.min(self.tabs.len() - 1));
         Task::none()
     }
@@ -1681,44 +1899,22 @@ impl App {
         ]
         .align_y(iced::Alignment::Center)
         .padding([6, 6]);
-        let tabs = column(self.tabs.iter().enumerate().map(|(at, tab)| {
-            let active = at == self.current;
-            let (where_, color) = match (&tab.target, &tab.cwd) {
-                _ if !tab.chat.asking.is_empty() => ("✦ pide permiso".to_owned(), style::AGENT),
-                _ if tab.chat.busy => ("✦ trabajando…".to_owned(), style::AGENT),
-                _ if tab.phase == Phase::Running && !tab.shown => {
-                    ("● ejecutando".to_owned(), style::ACCENT)
-                }
-                (Target::Ssh(_), _) => ("ssh".to_owned(), style::MUTED),
-                (Target::Local, Some(cwd)) => {
-                    (attach::tail(&tilde(cwd, &self.home), 30), style::MUTED)
-                }
-                (Target::Local, None) => ("local".to_owned(), style::MUTED),
-            };
-            let key = if at < 9 {
-                format!("⌘{}", at + 1)
-            } else {
-                String::new()
-            };
-            let label = column![
-                row![
-                    text(self.tab_title(tab))
-                        .size(style::small() + 1.0)
-                        .font(style::mono())
-                        .width(Length::Fill),
-                    text(key).size(style::small()).color(style::MUTED),
-                ],
-                text(where_).size(style::small() - 1.0).color(color),
-            ]
-            .spacing(2);
-            button(label)
-                .width(Length::Fill)
-                .padding([6, 10])
-                .style(style::tab(active))
-                .on_press(Message::Run(Action::Tab(at)))
-                .into()
-        }))
-        .spacing(2);
+        let mut tabs = column![].spacing(2);
+        let mut over = None;
+        for (at, tab) in self.tabs.iter().enumerate() {
+            let group = tab.group.and_then(|id| self.group(id));
+            if let Some(group) = group.filter(|g| over != Some(g.id)) {
+                tabs = tabs.push(self.group_view(group));
+            }
+            over = tab.group;
+            // The tab in front shows even in a folded group.
+            if group.is_none_or(|g| !g.folded) || at == self.current {
+                let inset = if group.is_some() { 10.0 } else { 0.0 };
+                tabs = tabs.push(
+                    container(self.tab_view(at, tab)).padding(iced::Padding::default().left(inset)),
+                );
+            }
+        }
         container(column![head, scrollable(tabs).height(Length::Fill)].spacing(4))
             .padding([4, 8])
             .width(230)
@@ -1727,8 +1923,100 @@ impl App {
             .into()
     }
 
-    /// A tab's name: its host over SSH, else the folder its shell is in.
+    /// The name being typed for `what`, if it is that one's turn.
+    fn rename_view(&self, what: Named) -> Option<Element<'_, Message>> {
+        let renaming = self.renaming.as_ref().filter(|r| r.what == what)?;
+        let input = text_input("nombre", &renaming.name)
+            .id(Id::new(RENAME))
+            .on_input(Message::Name)
+            .on_submit(Message::Named(true))
+            .size(style::small() + 1.0)
+            .padding([6, 8]);
+        Some(input.into())
+    }
+
+    /// A group's header: a click folds it, a right click lists what can be
+    /// done with it.
+    fn group_view<'a>(&'a self, group: &'a Group) -> Element<'a, Message> {
+        if let Some(input) = self.rename_view(Named::Group(group.id)) {
+            return input;
+        }
+        let inside = || self.tabs.iter().filter(|t| t.group == Some(group.id));
+        // A folded group still says that an agent in it needs something.
+        let mark = if !group.folded {
+            None
+        } else if inside().any(|t| !t.chat.asking.is_empty()) {
+            Some("✦ pide permiso".to_owned())
+        } else if inside().any(|t| t.chat.busy) {
+            Some("✦ trabajando…".to_owned())
+        } else {
+            Some(inside().count().to_string())
+        };
+        let part = |label: String| text(label).size(style::small()).color(style::MUTED);
+        let label = row![
+            part(if group.folded { "▸" } else { "▾" }.into()),
+            text(&group.name).size(style::small()).width(Length::Fill),
+        ]
+        .push(mark.map(part))
+        .spacing(6);
+        let header = button(label)
+            .width(Length::Fill)
+            .padding([5, 6])
+            .style(style::tab(false))
+            .on_press(Message::Run(Action::Fold(group.id)));
+        mouse_area(header)
+            .on_right_press(Message::GroupMenu(group.id))
+            .into()
+    }
+
+    fn tab_view<'a>(&'a self, at: usize, tab: &'a Tab) -> Element<'a, Message> {
+        if let Some(input) = self.rename_view(Named::Tab(tab.term.id)) {
+            return input;
+        }
+        let active = at == self.current;
+        let (where_, color) = match (&tab.target, &tab.cwd) {
+            _ if !tab.chat.asking.is_empty() => ("✦ pide permiso".to_owned(), style::AGENT),
+            _ if tab.chat.busy => ("✦ trabajando…".to_owned(), style::AGENT),
+            _ if tab.phase == Phase::Running && !tab.shown => {
+                ("● ejecutando".to_owned(), style::ACCENT)
+            }
+            (Target::Ssh(host), _) if tab.name.is_some() => (format!("ssh {host}"), style::MUTED),
+            (Target::Ssh(_), _) => ("ssh".to_owned(), style::MUTED),
+            (Target::Local, Some(cwd)) => (attach::tail(&tilde(cwd, &self.home), 30), style::MUTED),
+            (Target::Local, None) => ("local".to_owned(), style::MUTED),
+        };
+        let key = if at < 9 {
+            format!("⌘{}", at + 1)
+        } else {
+            String::new()
+        };
+        let label = column![
+            row![
+                text(self.tab_title(tab))
+                    .size(style::small() + 1.0)
+                    .font(style::mono())
+                    .width(Length::Fill),
+                text(key).size(style::small()).color(style::MUTED),
+            ],
+            text(where_).size(style::small() - 1.0).color(color),
+        ]
+        .spacing(2);
+        let press = button(label)
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(style::tab(active))
+            .on_press(Message::TabPressed(at));
+        mouse_area(press)
+            .on_right_press(Message::TabMenu(at))
+            .into()
+    }
+
+    /// A tab's name: the one the user gave it, else its host over SSH or the
+    /// folder its shell is in.
     fn tab_title(&self, tab: &Tab) -> String {
+        if let Some(name) = &tab.name {
+            return name.clone();
+        }
         match (&tab.target, &tab.cwd) {
             (Target::Ssh(host), _) => host.clone(),
             (Target::Local, Some(cwd)) => {
@@ -2001,6 +2289,19 @@ impl App {
             iced::Event::Window(window::Event::CloseRequested) => Some(Message::CloseWindow),
             _ => None,
         });
+        let unnamed = self.renaming.as_ref().map(|_| {
+            iced::event::listen_with(|event, _, _| {
+                use iced::keyboard::{Event, Key, key::Named};
+                let escape = matches!(
+                    event,
+                    iced::Event::Keyboard(Event::KeyPressed {
+                        key: Key::Named(Named::Escape),
+                        ..
+                    })
+                );
+                escape.then_some(Message::Named(false))
+            })
+        });
         // Escape and the arrows only matter while the palette is open.
         let escape = self.palette.as_ref().map(|_| {
             iced::event::listen_with(|event, _, _| {
@@ -2019,7 +2320,7 @@ impl App {
                 }
             })
         });
-        Subscription::batch(terms.chain(escape).chain([drops]))
+        Subscription::batch(terms.chain(escape).chain(unnamed).chain([drops]))
     }
 }
 
@@ -2224,6 +2525,7 @@ fn welcome() -> Element<'static, Message> {
                 key("⌘P", "acciones, ssh <host>"),
                 key("⌘T  ⌘W", "abrir y cerrar pestaña"),
                 key("⌘1-9", "ir a una pestaña"),
+                key("⌘G", "nombre y grupo de la pestaña"),
                 key("⌘J", "mostrar u ocultar al agente"),
                 key("⌘E", "ver la terminal viva"),
                 key("⌘K", "limpiar la pestaña"),

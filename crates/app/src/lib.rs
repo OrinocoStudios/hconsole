@@ -11,6 +11,7 @@ pub mod editor;
 pub mod feed;
 pub mod flow;
 pub mod git;
+pub mod groups;
 pub mod guard;
 pub mod palette;
 pub mod past;

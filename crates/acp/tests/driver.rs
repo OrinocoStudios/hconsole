@@ -350,7 +350,7 @@ fn a_saved_session_that_will_not_load_starts_afresh_and_says_so() {
     let said = events(&run);
     assert!(
         said.iter()
-            .any(|e| matches!(e, Event::Notice(n) if n.contains("sesión anterior"))),
+            .any(|e| matches!(e, Event::Notice(n) if n.contains("previous session"))),
         "{said:?}"
     );
 }
@@ -384,7 +384,7 @@ fn a_saved_session_whose_profile_is_skipped_says_it_was_lost() {
 fn says_context_is_lost(run: &Run) -> bool {
     events(run)
         .iter()
-        .any(|e| matches!(e, Event::Notice(n) if n.contains("sesión anterior")))
+        .any(|e| matches!(e, Event::Notice(n) if n.contains("previous session")))
 }
 
 #[test]

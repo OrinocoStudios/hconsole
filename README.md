@@ -9,7 +9,7 @@ host (`orinoco-remote`).
 
 ## Instalar
 
-Descarga el `.dmg` desde la [web](https://hconsole.orinocostudios.org/#instalar)
+Descarga el `.dmg` desde la [web](https://hconsole.orinocostudios.org/#install)
 (beta 0.1.0, solo Apple Silicon). Solo necesita los CLIs con sesión iniciada.
 
 ## Compilar desde el código
@@ -45,6 +45,7 @@ disabled = ["hyperframes"]  # skills que nunca llegan al agente
 enabled = ["obsidian"]      # MCP permitidos; el resto apagados
 
 [ui]
+language = "en"             # o "es": el idioma de la app
 font = "Menlo"              # fuente monoespaciada instalada (avisa si no está)
 font_size = 13              # 9–24
 
@@ -78,7 +79,7 @@ español: `/cambiar` y `/equipo`.
 **Equipo:** `/team <tarea>` (o pedirlo con tus palabras) hace que el agente
 reparta el trabajo entre tus otras cuentas, hasta tres a la vez. Los ayudantes
 solo leen, se ven en el flujo y se pueden parar. Gastan la cuota de su cuenta.
-Aún no funciona en pestañas SSH. En ⌘G → «Cuentas permitidas en la pestaña» se
+Aún no funciona en pestañas SSH. En ⌘G → «Accounts allowed in the tab» se
 limita qué cuentas puede usar cada pestaña, también en el relevo.
 Arrastra la ventana desde la barra de arriba.
 

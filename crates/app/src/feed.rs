@@ -3,6 +3,8 @@
 
 use acp::driver::Event;
 use acp::team::TeamEvent;
+use config::lang::tr;
+use config::say;
 use harness::handoff::last_request;
 use harness::relay::Why;
 use iced::widget::markdown;
@@ -154,8 +156,8 @@ impl Feed {
             Event::Update(message) => self.update(&message["params"]["update"]),
             Event::Replayed(updates) => self.replay(updates),
             Event::Relay { from, to, why } => self.notice(match why {
-                Why::OutOfQuota => format!("{from} sin cuota → {to}"),
-                Why::NoLogin => format!("{from} sin login → {to}"),
+                Why::OutOfQuota => say!("{from} out of quota → {to}", "{from} sin cuota → {to}"),
+                Why::NoLogin => say!("{from} signed out → {to}", "{from} sin login → {to}"),
                 Why::Asked | Why::Failed => format!("{from} → {to}"),
             }),
             Event::Notice(text) => self.notice(text.clone()),
@@ -172,7 +174,7 @@ impl Feed {
             if update["sessionUpdate"] == "user_message_chunk" {
                 let text = update["content"]["text"].as_str().unwrap_or_default();
                 if let Some(request) = last_request(text) {
-                    past.notice("relevo desde otro agente");
+                    past.notice(tr("handoff from another agent", "relevo desde otro agente"));
                     past.user(request);
                     continue;
                 }
@@ -187,7 +189,10 @@ impl Feed {
         }
         let earlier = past.entries.len().saturating_sub(HISTORY);
         if earlier > 0 {
-            self.notice(format!("{earlier} entradas anteriores no se muestran"));
+            self.notice(say!(
+                "{earlier} earlier entries not shown",
+                "{earlier} entradas anteriores no se muestran"
+            ));
         }
         self.entries
             .extend(past.entries.into_iter().skip(earlier).map(|e| match e {
@@ -390,7 +395,7 @@ mod tests {
         assert_eq!(
             feed.entries,
             [
-                Entry::Notice("claude sin cuota → codex".into()),
+                Entry::Notice("claude out of quota → codex".into()),
                 Entry::Notice("codex → claude".into()),
                 Entry::Notice("grok skipped: no login".into()),
             ]
@@ -436,7 +441,7 @@ mod tests {
         assert_eq!(feed.entries.len(), HISTORY + 1);
         assert_eq!(
             feed.entries[0],
-            Entry::Notice("3 entradas anteriores no se muestran".into())
+            Entry::Notice("3 earlier entries not shown".into())
         );
     }
 

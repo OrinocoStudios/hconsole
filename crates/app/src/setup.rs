@@ -39,12 +39,15 @@ impl std::fmt::Display for Target {
     }
 }
 
-/// The config at `path`, with `~` meaning `user_home`; defaults when the
+/// The config at `path`, whose language the app speaks from here on, with `~` meaning `user_home`; defaults when the
 /// file does not exist.
 pub fn load_config(path: &Path, user_home: &Path) -> Result<Config, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Config::from_toml(&text)
-            .map(|config| config.resolved(user_home))
+            .map(|config| {
+                config::lang::speak(config.ui.language);
+                config.resolved(user_home)
+            })
             .map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),

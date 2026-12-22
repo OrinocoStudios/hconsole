@@ -2,6 +2,7 @@
 //! an SSH tab the file is copied to the host first (`scp`), so the path
 //! typed is one the host can open.
 
+use config::say;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -85,7 +86,7 @@ pub fn upload(host: &str, local: &Path) -> Result<(), String> {
         }
         let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         Err(if said.is_empty() {
-            format!("{program} falló")
+            say!("{program} failed", "{program} falló")
         } else {
             said
         })

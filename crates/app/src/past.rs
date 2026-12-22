@@ -1,6 +1,8 @@
 //! The list of past agent sessions (⌘Y): what each account's agent lists,
 //! joined newest first, and how each reads in the palette.
 
+use config::lang::tr;
+use config::say;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -92,7 +94,7 @@ impl Sessions {
         let item = |row: &Row| {
             let title = row.title.split_whitespace().collect::<Vec<_>>().join(" ");
             let title = match title.chars().count() {
-                0 => "(sin título)".to_owned(),
+                0 => tr("(untitled)", "(sin título)").to_owned(),
                 n if n > TITLE => {
                     let start: String = title.chars().take(TITLE - 1).collect();
                     format!("{start}…")
@@ -127,11 +129,11 @@ pub fn now() -> i64 {
 fn ago(then: i64, now: i64) -> String {
     let minutes = (now - then).max(0) / 60;
     match (then, minutes) {
-        (0, _) => "sin fecha".into(),
-        (_, 0) => "ahora".into(),
-        (_, 1..60) => format!("hace {minutes} min"),
-        (_, 60..1440) => format!("hace {} h", minutes / 60),
-        _ => format!("hace {} d", minutes / 1440),
+        (0, _) => tr("no date", "sin fecha").into(),
+        (_, 0) => tr("now", "ahora").into(),
+        (_, 1..60) => say!("{minutes} min ago", "hace {minutes} min"),
+        (_, 60..1440) => say!("{} h ago", "hace {} h", minutes / 60),
+        _ => say!("{} d ago", "hace {} d", minutes / 1440),
     }
 }
 
@@ -220,9 +222,9 @@ mod tests {
         assert_eq!(
             labels,
             [
-                format!("{}…\nhace 1 h · codex · ssh homelab", "x".repeat(59)).as_str(),
-                "Arregla el login\nhace 2 h · claude · ~/dev",
-                "(sin título)\nsin fecha · claude · ~/dev",
+                format!("{}…\n1 h ago · codex · ssh homelab", "x".repeat(59)).as_str(),
+                "Arregla el login\n2 h ago · claude · ~/dev",
+                "(untitled)\nno date · claude · ~/dev",
             ]
         );
         let Action::Resume(first) = &items[0].action else {
@@ -251,10 +253,10 @@ mod tests {
     #[test]
     fn age_reads_in_the_largest_whole_unit() {
         let day = 86_400;
-        assert_eq!(ago(day, day + 59), "ahora");
-        assert_eq!(ago(day, day + 60 * 59), "hace 59 min");
-        assert_eq!(ago(day, 2 * day - 1), "hace 23 h");
-        assert_eq!(ago(day, 3 * day), "hace 2 d");
-        assert_eq!(ago(2 * day, day), "ahora", "a clock behind");
+        assert_eq!(ago(day, day + 59), "now");
+        assert_eq!(ago(day, day + 60 * 59), "59 min ago");
+        assert_eq!(ago(day, 2 * day - 1), "23 h ago");
+        assert_eq!(ago(day, 3 * day), "2 d ago");
+        assert_eq!(ago(2 * day, day), "now", "a clock behind");
     }
 }

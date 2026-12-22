@@ -1,5 +1,7 @@
 //! Global configuration, read from `~/.config/orinoco-term/config.toml`.
 
+pub mod lang;
+
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -43,6 +45,7 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
+    pub language: lang::Language,
     pub font: String,
     pub font_size: f32,
 }
@@ -50,6 +53,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
+            language: lang::Language::default(),
             font: "Menlo".into(),
             font_size: 13.0,
         }
@@ -166,14 +170,16 @@ impl Config {
         let mut warnings = Vec::new();
         for (i, profile) in profiles.iter().enumerate() {
             if profiles[..i].iter().any(|p| p.name == profile.name) {
-                warnings.push(format!(
+                warnings.push(say!(
+                    "profile “{}” is repeated: the first one counts",
                     "perfil «{}» repetido: vale el primero",
                     profile.name
                 ));
             }
         }
         if !UiConfig::SIZES.contains(&self.ui.font_size) {
-            warnings.push(format!(
+            warnings.push(say!(
+                "ui.font_size {} is outside {}–{}: using {}",
                 "ui.font_size {} fuera de {}–{}: uso {}",
                 self.ui.font_size,
                 UiConfig::SIZES.start(),
@@ -183,7 +189,10 @@ impl Config {
         }
         for name in &self.relay.order {
             if !profiles.iter().any(|p| &p.name == name) {
-                warnings.push(format!("relay.order: «{name}» no es ningún perfil"));
+                warnings.push(say!(
+                    "relay.order: “{name}” is not a profile",
+                    "relay.order: «{name}» no es ningún perfil"
+                ));
             }
         }
         warnings
@@ -268,8 +277,8 @@ mod tests {
         .unwrap();
         let warnings = config.warnings();
         assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings[0].contains("«a»"));
-        assert!(warnings[1].contains("«ghost»"));
+        assert!(warnings[0].contains("“a”"));
+        assert!(warnings[1].contains("“ghost”"));
         assert!(Config::default().warnings().is_empty());
     }
 
@@ -388,5 +397,13 @@ mod tests {
     #[test]
     fn rejects_unknown_keys() {
         assert!(Config::from_toml("[skills]\ndisabeld = []").is_err());
+    }
+
+    #[test]
+    fn the_language_is_english_unless_the_config_says_spanish() {
+        let language = |text| Config::from_toml(text).unwrap().ui.language;
+        assert_eq!(language(""), lang::Language::English);
+        assert_eq!(language("[ui]\nlanguage = \"es\""), lang::Language::Spanish);
+        assert!(Config::from_toml("[ui]\nlanguage = \"fr\"").is_err());
     }
 }

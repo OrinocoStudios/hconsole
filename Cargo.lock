@@ -1379,6 +1379,7 @@ version = "0.8.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "config",
  "iced",
  "iced_core",
  "iced_graphics",

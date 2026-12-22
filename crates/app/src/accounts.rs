@@ -1,6 +1,8 @@
 //! The agent accounts to choose from, and adding one: a folder of its own,
 //! an entry in the config, and the CLI's login, which the user completes.
 
+use config::lang::tr;
+use config::say;
 use std::path::Path;
 
 use config::{Agent, Config, Profile};
@@ -23,7 +25,7 @@ impl Account {
         match (&self.who, self.ready) {
             (Some(who), _) => format!("{} · {who}", self.name),
             (None, true) => self.name.clone(),
-            (None, false) => format!("{} · sin iniciar sesión", self.name),
+            (None, false) => say!("{} · not signed in", "{} · sin iniciar sesión", self.name),
         }
     }
 }
@@ -65,7 +67,10 @@ pub fn toggled(
         .cloned()
         .collect();
     match now.len() {
-        0 => Err("la pestaña necesita al menos una cuenta"),
+        0 => Err(tr(
+            "the tab needs at least one account",
+            "la pestaña necesita al menos una cuenta",
+        )),
         n if n == all.len() => Ok(None),
         _ => Ok(Some(now)),
     }
@@ -125,7 +130,11 @@ pub fn added(text: &str, profile: &Profile) -> Result<String, String> {
     }
     let after = Config::from_toml(&text).map_err(|e| e.to_string())?;
     if after.profiles != wanted {
-        return Err("no pude añadir la cuenta sin tocar las demás".into());
+        return Err(tr(
+            "could not add the account without touching the others",
+            "no pude añadir la cuenta sin tocar las demás",
+        )
+        .into());
     }
     Ok(text)
 }
@@ -199,8 +208,8 @@ mod tests {
                 "claude · uno@example.com",
                 "codex",
                 "grok",
-                "claude-2 · sin iniciar sesión",
-                "codex-2 · sin iniciar sesión",
+                "claude-2 · not signed in",
+                "codex-2 · not signed in",
             ]
         );
         for name in [".claude-2", ".codex-2"] {

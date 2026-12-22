@@ -2,6 +2,7 @@
 //! and when it reports it is out of quota or logged out the driver hands
 //! the session to the next profile in the user's order.
 
+use config::lang::tr;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -165,7 +166,11 @@ impl<L: Launcher> Driver<L> {
             {
                 if resuming && !resumed {
                     recorder.emit(Event::Notice(
-                        "no pude retomar la sesión anterior: empieza una nueva".into(),
+                        tr(
+                            "could not resume the previous session: starting a new one",
+                            "no pude retomar la sesión anterior: empieza una nueva",
+                        )
+                        .into(),
                     ));
                 }
                 recorder.rebuilding.store(false, Ordering::SeqCst);

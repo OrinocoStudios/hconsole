@@ -4,6 +4,8 @@
 //! global context, with only the allowed skills and MCP servers, and over
 //! SSH only with the remote tools. Values come from the 2026-12-14 spikes.
 
+use config::lang::tr;
+use config::say;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -101,9 +103,10 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
     let over_ssh = request.remote.is_some();
     let helper = request.role == Role::Helper;
     if helper && over_ssh {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
+            "the team's helpers do not work over SSH yet",
             "los ayudantes del equipo aún no trabajan por SSH",
-        ));
+        )));
     }
     let enabled_mcps = if helper { &[] } else { request.enabled_mcps };
     let enabled = if helper {
@@ -188,9 +191,10 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
             }
         }
         Agent::Grok if over_ssh => {
-            return Err(io::Error::other(
+            return Err(io::Error::other(tr(
+                "grok does not work over SSH yet: its tools would run on this Mac",
                 "grok aún no trabaja por SSH: sus herramientas correrían en este Mac",
-            ));
+            )));
         }
         Agent::Grok => {
             let setup = GrokSetup {
@@ -240,10 +244,12 @@ fn claude_mcps(user_home: &Path, enabled: &[String]) -> (Vec<Value>, Vec<String>
         let def = &defined[name];
         match acp_mcp(name, def) {
             Some(server) => servers.push(server),
-            None if def.is_null() => {
-                notes.push(format!("claude no tiene el MCP «{name}» en ~/.claude.json"))
-            }
-            None => notes.push(format!(
+            None if def.is_null() => notes.push(say!(
+                "claude has no MCP “{name}” in ~/.claude.json",
+                "claude no tiene el MCP «{name}» en ~/.claude.json"
+            )),
+            None => notes.push(say!(
+                "the MCP “{name}” in ~/.claude.json cannot be used",
                 "el MCP «{name}» de ~/.claude.json no se puede usar"
             )),
         }

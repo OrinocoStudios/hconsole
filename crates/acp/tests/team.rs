@@ -227,7 +227,7 @@ fn a_slow_helper_is_reported_as_working_and_can_be_stopped() {
     };
     stop.now();
     let (text, _) = lead.call("results", json!({}));
-    assert!(text.contains("parado por el usuario"), "{text}");
+    assert!(text.contains("stopped by the user"), "{text}");
     // What was told once is not told again.
     assert!(!text.contains("codex: revisa"), "{text}");
 }
@@ -241,7 +241,7 @@ fn a_helper_that_fails_does_not_sink_the_others() {
     );
     assert!(!failed);
     assert!(text.contains("no arranca"), "{text}");
-    assert!(text.contains("sin cuota"), "{text}");
+    assert!(text.contains("out of quota"), "{text}");
     assert!(text.contains("codex: c"), "{text}");
 }
 

@@ -1,6 +1,7 @@
 //! The agent session on its own thread: the GUI sends [`Command`]s and gets
 //! [`Note`]s back. Permission requests wait for the user's answer.
 
+use config::say;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -120,7 +121,10 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
     let team = match team.transpose() {
         Ok(team) => team.map(Arc::new),
         Err(e) => {
-            notify(Note::Event(Event::Notice(format!("sin equipo: {e}"))));
+            notify(Note::Event(Event::Notice(say!(
+                "no team: {e}",
+                "sin equipo: {e}"
+            ))));
             None
         }
     };

@@ -2,6 +2,7 @@
 //! stdout and stdin. A thread reads the agent's lines; requests wait for
 //! their answer on a channel.
 
+use config::say;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
@@ -144,7 +145,11 @@ impl Connection {
         rx.recv_timeout(patience).unwrap_or_else(|e| match e {
             RecvTimeoutError::Timeout => Err(RpcError::new(
                 -32000,
-                format!("sin respuesta en {} s", patience.as_secs()),
+                say!(
+                    "no answer in {} s",
+                    "sin respuesta en {} s",
+                    patience.as_secs()
+                ),
             )),
             RecvTimeoutError::Disconnected => Err(RpcError::closed()),
         })
@@ -271,7 +276,7 @@ mod tests {
         });
         conn.give_up_after(Duration::from_millis(20));
         let err = conn.request("initialize", json!({})).unwrap_err();
-        assert!(err.message.contains("sin respuesta"), "{}", err.message);
+        assert!(err.message.contains("no answer"), "{}", err.message);
         let _ = conn.request("end", json!({}));
     }
 

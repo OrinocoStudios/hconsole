@@ -6,6 +6,7 @@
 //! give up on a slow tool: what is not done by then is asked for again with
 //! `results`.
 
+use config::lang::tr;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -338,7 +339,9 @@ impl Board {
                     Err(String::new())
                 };
                 let outcome = match outcome {
-                    Err(_) if stop.stopped() => Err("parado por el usuario".into()),
+                    Err(_) if stop.stopped() => {
+                        Err(tr("stopped by the user", "parado por el usuario").into())
+                    }
                     outcome => outcome,
                 };
                 board.set(id, State::Done(outcome.clone()));
@@ -413,11 +416,17 @@ impl Board {
         over.store(true, Ordering::SeqCst);
         let (said, trouble) = listener.join().unwrap_or_default();
         match ended {
-            Ok(()) if said.trim().is_empty() => Err("no contestó nada".into()),
-            Ok(()) => Ok(said.trim().to_owned()),
-            Err(DriveError::Exhausted) => {
-                Err(trouble.unwrap_or_else(|| "sin cuota o sin sesión iniciada".into()))
+            Ok(()) if said.trim().is_empty() => {
+                Err(tr("it did not answer", "no contestó nada").into())
             }
+            Ok(()) => Ok(said.trim().to_owned()),
+            Err(DriveError::Exhausted) => Err(trouble.unwrap_or_else(|| {
+                tr(
+                    "out of quota or signed out",
+                    "sin cuota o sin sesión iniciada",
+                )
+                .into()
+            })),
             Err(e) => Err(e.to_string()),
         }
     }

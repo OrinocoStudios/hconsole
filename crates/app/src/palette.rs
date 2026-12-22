@@ -2,6 +2,8 @@
 //! a few letters of it.
 
 use config::Agent;
+use config::lang::tr;
+use config::say;
 
 use crate::accounts::Account;
 pub use crate::action::Action;
@@ -17,28 +19,62 @@ pub struct Item {
 pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
     let item = |label: String, action| Item { label, action };
     let mut items = vec![
-        item("Nueva pestaña local".into(), Action::NewTab),
-        item("Renombrar o agrupar la pestaña".into(), Action::TabMenu),
-        item("Nueva sesión de agente".into(), Action::NewSession),
-        item("Sesiones pasadas del agente".into(), Action::Past),
         item(
-            "Cambiar editor: terminal / agente".into(),
+            tr("New local tab", "Nueva pestaña local").into(),
+            Action::NewTab,
+        ),
+        item(
+            tr("Rename or group the tab", "Renombrar o agrupar la pestaña").into(),
+            Action::TabMenu,
+        ),
+        item(
+            tr("New agent session", "Nueva sesión de agente").into(),
+            Action::NewSession,
+        ),
+        item(
+            tr("Past agent sessions", "Sesiones pasadas del agente").into(),
+            Action::Past,
+        ),
+        item(
+            tr(
+                "Switch editor: terminal / agent",
+                "Cambiar editor: terminal / agente",
+            )
+            .into(),
             Action::ToggleMode,
         ),
         item(
-            "Mostrar u ocultar al agente en el flujo".into(),
+            tr(
+                "Show or hide the agent in the flow",
+                "Mostrar u ocultar al agente en el flujo",
+            )
+            .into(),
             Action::ToggleAgent,
         ),
-        item("Mostrar u ocultar la terminal".into(), Action::ShowTerminal),
-        item("Limpiar la pestaña".into(), Action::Clear),
-        item("Elegir o añadir cuenta del agente".into(), Action::Accounts),
+        item(
+            tr("Show or hide the terminal", "Mostrar u ocultar la terminal").into(),
+            Action::ShowTerminal,
+        ),
+        item(
+            tr("Clear the tab", "Limpiar la pestaña").into(),
+            Action::Clear,
+        ),
+        item(
+            tr(
+                "Choose or add an agent account",
+                "Elegir o añadir cuenta del agente",
+            )
+            .into(),
+            Action::Accounts,
+        ),
     ];
     items.extend(hosts.iter().map(|h| ssh(h)));
-    items.extend(
-        profiles
-            .iter()
-            .map(|p| item(format!("Agente: cambiar a {p}"), Action::Profile(p.clone()))),
-    );
+    items.extend(profiles.iter().map(|p| {
+        item(
+            say!("Agent: switch to {p}", "Agente: cambiar a {p}"),
+            Action::Profile(p.clone()),
+        )
+    }));
     items
 }
 
@@ -46,44 +82,70 @@ pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
 pub fn tab_menu(groups: &[Group], own: Option<GroupId>) -> Vec<Item> {
     let item = |label: String, action| Item { label, action };
     let mut items = vec![
-        item("Renombrar la pestaña".into(), Action::RenameTab),
-        item("Nuevo grupo con esta pestaña".into(), Action::NewGroup),
+        item(
+            tr("Rename the tab", "Renombrar la pestaña").into(),
+            Action::RenameTab,
+        ),
+        item(
+            tr("New group with this tab", "Nuevo grupo con esta pestaña").into(),
+            Action::NewGroup,
+        ),
     ];
-    items.extend(
-        groups
-            .iter()
-            .filter(|g| Some(g.id) != own)
-            .map(|g| item(format!("Mover a «{}»", g.name), Action::MoveTo(Some(g.id)))),
-    );
+    items.extend(groups.iter().filter(|g| Some(g.id) != own).map(|g| {
+        item(
+            say!("Move to “{}”", "Mover a «{}»", g.name),
+            Action::MoveTo(Some(g.id)),
+        )
+    }));
     if let Some(group) = groups.iter().find(|g| Some(g.id) == own) {
         items.push(item(
-            format!("Sacar de «{}»", group.name),
+            say!("Take out of “{}”", "Sacar de «{}»", group.name),
             Action::MoveTo(None),
         ));
         items.extend(group_menu(group));
     }
     items.push(item(
-        "Cuentas permitidas en la pestaña".into(),
+        tr(
+            "Accounts allowed in the tab",
+            "Cuentas permitidas en la pestaña",
+        )
+        .into(),
         Action::TabAccounts,
     ));
-    items.push(item("Cerrar la pestaña".into(), Action::CloseTab));
+    items.push(item(
+        tr("Close the tab", "Cerrar la pestaña").into(),
+        Action::CloseTab,
+    ));
     items
 }
 
 /// What can be done with a group.
 pub fn group_menu(group: &Group) -> Vec<Item> {
     let item = |verb: &str, action| Item {
-        label: format!("{verb} «{}»", group.name),
+        label: say!("{verb} “{}”", "{verb} «{}»", group.name),
         action,
     };
     vec![
-        item("Renombrar el grupo", Action::RenameGroup(group.id)),
-        item("Nueva pestaña en", Action::TabIn(group.id)),
         item(
-            if group.folded { "Desplegar" } else { "Plegar" },
+            tr("Rename the group", "Renombrar el grupo"),
+            Action::RenameGroup(group.id),
+        ),
+        item(
+            tr("New tab in", "Nueva pestaña en"),
+            Action::TabIn(group.id),
+        ),
+        item(
+            if group.folded {
+                tr("Unfold", "Desplegar")
+            } else {
+                tr("Fold", "Plegar")
+            },
             Action::Fold(group.id),
         ),
-        item("Deshacer el grupo", Action::Ungroup(group.id)),
+        item(
+            tr("Ungroup", "Deshacer el grupo"),
+            Action::Ungroup(group.id),
+        ),
     ]
 }
 
@@ -95,7 +157,7 @@ pub fn accounts(accounts: &[Account], active: &str) -> Vec<Item> {
     };
     let (current, others): (Vec<_>, Vec<_>) = accounts.iter().partition(|a| a.name == active);
     let add = Agent::ALL.map(|agent| Item {
-        label: format!("+ Añadir cuenta de {}", agent.name()),
+        label: say!("+ Add a {} account", "+ Añadir cuenta de {}", agent.name()),
         action: Action::AddAccount(agent),
     });
     current
@@ -225,9 +287,9 @@ mod tests {
             [
                 "● codex",
                 "○ claude",
-                "+ Añadir cuenta de claude",
-                "+ Añadir cuenta de codex",
-                "+ Añadir cuenta de grok",
+                "+ Add a claude account",
+                "+ Add a codex account",
+                "+ Add a grok account",
             ]
         );
         assert_eq!(items[1].action, Action::Profile("claude".into()));
@@ -271,7 +333,7 @@ mod tests {
             action: Action::Ssh("vps".into())
         }));
         assert!(items.contains(&Item {
-            label: "Agente: cambiar a codex".into(),
+            label: "Agent: switch to codex".into(),
             action: Action::Profile("codex".into())
         }));
         assert!(items.iter().any(|i| i.action == Action::NewTab));
@@ -286,10 +348,7 @@ mod tests {
     #[test]
     fn letters_match_in_order_ignoring_case_and_gaps() {
         assert_eq!(labels(&search(&all(), "sshhml")), ["SSH: homelab"]);
-        assert_eq!(
-            labels(&search(&all(), "CODEX")),
-            ["Agente: cambiar a codex"]
-        );
+        assert_eq!(labels(&search(&all(), "CODEX")), ["Agent: switch to codex"]);
     }
 
     #[test]
@@ -347,12 +406,12 @@ mod tests {
             items.into_iter().map(|i| i.label).collect::<Vec<_>>()
         };
         let alone = labels(None);
-        assert!(alone.contains(&"Mover a «api»".into()) && alone.contains(&"Mover a «web»".into()));
-        assert!(!alone.iter().any(|l| l.starts_with("Sacar")));
+        assert!(alone.contains(&"Move to “api”".into()) && alone.contains(&"Move to “web”".into()));
+        assert!(!alone.iter().any(|l| l.starts_with("Take out")));
         let grouped = labels(Some(1));
-        assert!(grouped.contains(&"Sacar de «api»".into()));
-        assert!(grouped.contains(&"Deshacer el grupo «api»".into()));
-        assert!(!grouped.contains(&"Mover a «api»".into()));
+        assert!(grouped.contains(&"Take out of “api”".into()));
+        assert!(grouped.contains(&"Ungroup “api”".into()));
+        assert!(!grouped.contains(&"Move to “api”".into()));
     }
 
     #[test]

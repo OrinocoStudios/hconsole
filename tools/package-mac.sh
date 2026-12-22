@@ -45,7 +45,7 @@ wrapper() { # <adapter> <CLI> <variable naming the CLI>
 here=\$(cd "\$(dirname "\$0")/.." && pwd)
 if [ -z "\${$3:-}" ]; then
   $3=\$(command -v $2) || {
-    echo "$2 no está instalado, o no está en tu PATH" >&2
+    echo "$2 is not installed, or not in your PATH" >&2
     exit 127
   }
   export $3
@@ -72,7 +72,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.5</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>Un programa que ejecutas en HConsole quiere controlar otra app.</string>
+  <key>NSAppleEventsUsageDescription</key><string>A program you run in HConsole wants to control another app.</string>
 </dict></plist>
 PLIST
 

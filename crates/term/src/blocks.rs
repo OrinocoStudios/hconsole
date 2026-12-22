@@ -6,6 +6,7 @@
 //! bytes, and clears the live terminal at each prompt so it only shows the
 //! current one.
 
+use config::say;
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -227,7 +228,7 @@ impl Block {
 
     /// Says how many lines were dropped above the kept ones, if any.
     pub fn omitted_note(&self) -> Option<String> {
-        (self.omitted > 0).then(|| format!("… {} líneas antes", self.omitted))
+        (self.omitted > 0).then(|| say!("… {} earlier lines", "… {} líneas antes", self.omitted))
     }
 
     /// The output as text, under a note of the lines dropped above it.
@@ -854,7 +855,7 @@ mod tests {
         }
         let block = recorder.feed(b"\x1b]133;D;0\x07").finished.remove(0);
         assert!(
-            block.text().starts_with("… 1 líneas antes\n1\n2\n"),
+            block.text().starts_with("… 1 earlier lines\n1\n2\n"),
             "{}",
             block.text()
         );

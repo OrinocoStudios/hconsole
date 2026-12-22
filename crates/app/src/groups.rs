@@ -1,6 +1,7 @@
 //! Named groups of tabs. A tab carries its group's id, and the tabs of one
 //! group always sit together: the sidebar draws the group over them.
 
+use config::say;
 use serde::{Deserialize, Serialize};
 
 pub type GroupId = u64;
@@ -19,7 +20,7 @@ pub fn fresh(groups: &[Group]) -> Group {
     let id = groups.iter().map(|g| g.id).max().map_or(1, |id| id + 1);
     let taken = |name: &str| groups.iter().any(|g| g.name == name);
     let name = (1..)
-        .map(|n| format!("Grupo {n}"))
+        .map(|n| say!("Group {n}", "Grupo {n}"))
         .find(|name| !taken(name))
         .expect("a free number");
     Group {
@@ -72,11 +73,11 @@ mod tests {
     #[test]
     fn a_new_group_takes_a_free_id_and_name() {
         let first = fresh(&[]);
-        assert_eq!((first.id, first.name.as_str()), (1, "Grupo 1"));
+        assert_eq!((first.id, first.name.as_str()), (1, "Group 1"));
         let second = fresh(std::slice::from_ref(&first));
-        assert_eq!((second.id, second.name.as_str()), (2, "Grupo 2"));
+        assert_eq!((second.id, second.name.as_str()), (2, "Group 2"));
         // The first is gone: its name is free, the ids go on.
-        assert_eq!(fresh(&[second]).name, "Grupo 1");
+        assert_eq!(fresh(&[second]).name, "Group 1");
     }
 
     #[test]

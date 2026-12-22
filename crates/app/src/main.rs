@@ -2,6 +2,8 @@
 //! below it and one editor at the bottom that types into the terminal or
 //! talks to the agent (⌘I switches). `/switch <perfil>` moves the session.
 
+use config::lang::tr;
+use config::say;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -424,13 +426,19 @@ impl App {
             home.join("Library/Fonts"),
         ];
         if !font_found(&config.ui.font, &font_dirs) {
-            feed.notice(format!(
+            feed.notice(say!(
+                "config: font “{}” not found: using a system one",
                 "config: no encuentro la fuente «{}»: se usa otra del sistema",
                 config.ui.font
             ));
         }
         let hooks = shell::install(&home.join(STATE))
-            .map_err(|e| feed.notice(format!("bloques sin marcas de zsh: {e}")))
+            .map_err(|e| {
+                feed.notice(say!(
+                    "no blocks, zsh marks failed: {e}",
+                    "bloques sin marcas de zsh: {e}"
+                ))
+            })
             .ok();
         let (notify, notes) = unbounded();
         let show_agent = saved.show_agent || !feed.entries.is_empty();
@@ -514,9 +522,10 @@ impl App {
         tab.chat.saved = saved.session;
         tab.allowed = saved.allowed;
         if saved.busy {
-            tab.chat
-                .feed
-                .notice("la app se cerró mientras el agente trabajaba: pídele que siga");
+            tab.chat.feed.notice(tr(
+                "the app closed while the agent was working: ask it to go on",
+                "la app se cerró mientras el agente trabajaba: pídele que siga",
+            ));
         }
     }
 
@@ -653,13 +662,13 @@ impl App {
                 let (path, workspace) = (workspace_file(&self.home), self.workspace());
                 std::thread::spawn(move || {
                     if let Err(e) = persist::save(&path, &workspace) {
-                        eprintln!("estado no guardado: {e}");
+                        eprintln!("state not saved: {e}");
                     }
                 });
             }
             Message::CloseWindow => {
                 if let Err(e) = persist::save(&workspace_file(&self.home), &self.workspace()) {
-                    eprintln!("estado no guardado: {e}");
+                    eprintln!("state not saved: {e}");
                 }
                 return iced::exit();
             }
@@ -713,7 +722,8 @@ impl App {
                         && at.elapsed() < RECONNECT
                     {
                         let host = tab.target.to_string();
-                        tab.chat.feed.notice(format!(
+                        tab.chat.feed.notice(say!(
+                            "could not reconnect to {host}: ⌘P and “{host}” opens another tab",
                             "no pude reconectar con {host}: ⌘P y «{host}» abre otra pestaña"
                         ));
                         self.show_agent = true;
@@ -790,7 +800,10 @@ impl App {
             Message::GroupMenu(id) => {
                 let menu = self.group(id).map(palette::group_menu);
                 self.rename(true);
-                return self.show_palette("qué hago con el grupo", menu.unwrap_or_default());
+                return self.show_palette(
+                    tr("what to do with the group", "qué hago con el grupo"),
+                    menu.unwrap_or_default(),
+                );
             }
             Message::Name(name) => {
                 if let Some(renaming) = &mut self.renaming {
@@ -836,7 +849,11 @@ impl App {
                             self.put(at, &text);
                         }
                     }
-                    Err(why) => self.notice(format!("no se pudo subir {}: {why}", path.display())),
+                    Err(why) => self.notice(say!(
+                        "could not upload {}: {why}",
+                        "no se pudo subir {}: {why}",
+                        path.display()
+                    )),
                 }
             }
             Message::CheckSent(id) => {
@@ -921,7 +938,7 @@ impl App {
             chat.asking.clear();
             chat.busy = false;
             chat.unseen = false;
-            chat.feed.notice("nueva sesión");
+            chat.feed.notice(tr("new session", "nueva sesión"));
         }
     }
 
@@ -949,7 +966,13 @@ impl App {
             .map(|p| p.name)
             .collect();
         let items = palette::items(&hosts, &profiles);
-        let focus = self.show_palette("busca una acción, o ssh <host>", items);
+        let focus = self.show_palette(
+            tr(
+                "find an action, or ssh <host>",
+                "busca una acción, o ssh <host>",
+            ),
+            items,
+        );
         if let Some(palette) = &mut self.palette {
             palette.search = palette::search;
         }
@@ -961,7 +984,10 @@ impl App {
         let mut accounts = accounts::list(&self.config, &self.home);
         accounts.retain(|a| self.allows(&a.name));
         let items = palette::accounts(&accounts, &self.account());
-        self.show_palette("elige la cuenta del agente", items)
+        self.show_palette(
+            tr("choose the agent's account", "elige la cuenta del agente"),
+            items,
+        )
     }
 
     /// The past sessions of every account someone signed in to. Each agent
@@ -974,7 +1000,10 @@ impl App {
             .collect();
         self.next_id += 1;
         let id = self.next_id;
-        let focus = self.show_palette("busca en las sesiones pasadas", Vec::new());
+        let focus = self.show_palette(
+            tr("search past sessions", "busca en las sesiones pasadas"),
+            Vec::new(),
+        );
         if let Some(palette) = &mut self.palette {
             palette.past = Some(PastList {
                 id,
@@ -1041,7 +1070,8 @@ impl App {
             return;
         }
         if !past.cwd.is_dir() {
-            self.notice(format!(
+            self.notice(say!(
+                "cannot open that session: the folder {} is gone",
                 "no puedo abrir esa sesión: ya no existe la carpeta {}",
                 past.cwd.display()
             ));
@@ -1067,8 +1097,7 @@ impl App {
         }
         if live {
             self.notice(
-                "esta sesión cambió hace un momento: si sigue abierta en otro programa, \
-                 ciérrala allí antes de escribir aquí",
+                tr("this session changed a moment ago: if another program still has it open, close it there before typing here", "esta sesión cambió hace un momento: si sigue abierta en otro programa, ciérrala allí antes de escribir aquí"),
             );
         }
         self.ask(Command::Open);
@@ -1092,18 +1121,29 @@ impl App {
     fn no_team(&self) -> Option<&'static str> {
         let tab = self.tabs.get(self.current)?;
         if matches!(tab.target, Target::Ssh(_)) {
-            return Some("el equipo aún no trabaja por SSH: úsalo en una pestaña local");
+            return Some(tr(
+                "the team does not work over SSH yet: use it in a local tab",
+                "el equipo aún no trabaja por SSH: úsalo en una pestaña local",
+            ));
         }
         let accounts = accounts::list(&self.config, &self.home);
         let usable = accounts.iter().filter(|a| a.ready && self.allows(&a.name));
-        (usable.count() < 2)
-            .then_some("el equipo necesita al menos dos cuentas: ⌘U las añade, ⌘G las permite")
+        (usable.count() < 2).then_some(tr(
+            "the team needs at least two accounts: ⌘U adds them, ⌘G allows them",
+            "el equipo necesita al menos dos cuentas: ⌘U las añade, ⌘G las permite",
+        ))
     }
 
     fn open_allowed(&mut self) -> Task<Message> {
         let accounts = accounts::list(&self.config, &self.home);
         let items = palette::allowed(&accounts, |name| self.allows(name));
-        self.show_palette("qué cuentas puede usar esta pestaña", items)
+        self.show_palette(
+            tr(
+                "which accounts this tab may use",
+                "qué cuentas puede usar esta pestaña",
+            ),
+            items,
+        )
     }
 
     /// Lets the current tab use account `name`, or no longer. Its session
@@ -1111,7 +1151,10 @@ impl App {
     /// message picks the conversation up again.
     fn allow(&mut self, name: &str) {
         if self.busy() {
-            self.notice("el agente está ocupado: cambia las cuentas cuando termine");
+            self.notice(tr(
+                "the agent is busy: change the accounts when it finishes",
+                "el agente está ocupado: cambia las cuentas cuando termine",
+            ));
             return;
         }
         let all: Vec<_> = self.config.profiles().into_iter().map(|p| p.name).collect();
@@ -1129,7 +1172,8 @@ impl App {
             .saved
             .take_if(|s| kept.is_some_and(|names| !names.contains(&s.profile)));
         if let Some(out) = out {
-            self.notice(format!(
+            self.notice(say!(
+                "{} is no longer used in this tab: the next message starts another conversation",
                 "{} ya no se usa en esta pestaña: el próximo mensaje empieza otra conversación",
                 out.profile
             ));
@@ -1164,16 +1208,23 @@ impl App {
     /// be one the list cannot see, and the agent says when it has none.
     fn use_account(&mut self, name: String, typed: bool) {
         if self.busy() {
-            self.notice("el agente está ocupado: cambia cuando termine");
+            self.notice(tr(
+                "the agent is busy: switch when it finishes",
+                "el agente está ocupado: cambia cuando termine",
+            ));
             return;
         }
         let accounts = accounts::list(&self.config, &self.home);
         let Some(account) = accounts.iter().find(|a| a.name == name) else {
-            self.notice(format!("no hay ninguna cuenta «{name}»: ⌘U las muestra"));
+            self.notice(say!(
+                "there is no account “{name}”: ⌘U lists them",
+                "no hay ninguna cuenta «{name}»: ⌘U las muestra"
+            ));
             return;
         };
         if !self.allows(&name) {
-            self.notice(format!(
+            self.notice(say!(
+                "this tab may not use “{name}”: ⌘G changes its accounts",
                 "esta pestaña no puede usar «{name}»: ⌘G cambia sus cuentas"
             ));
             return;
@@ -1195,7 +1246,7 @@ impl App {
     fn add_account(&mut self, agent: config::Agent) {
         let profile = accounts::next(&self.config, agent, &self.home);
         if let Err(why) = self.write_account(&profile) {
-            self.notice(format!("cuenta no añadida: {why}"));
+            self.notice(say!("account not added: {why}", "cuenta no añadida: {why}"));
             return;
         }
         self.sign_in(&profile.name);
@@ -1228,7 +1279,8 @@ impl App {
             return;
         }
         self.mode = Mode::Shell;
-        self.notice(format!(
+        self.notice(say!(
+            "sign in to “{name}” in this tab, then choose it with ⌘U",
             "inicia sesión en «{name}» en esta pestaña; después elígela con ⌘U"
         ));
         if self.hooks.is_some() && self.shell.ends_with("zsh") {
@@ -1363,7 +1415,10 @@ impl App {
             Action::TabMenu => {
                 let own = self.tabs.get(self.current).and_then(|t| t.group);
                 let menu = palette::tab_menu(&self.groups, own);
-                return self.show_palette("qué hago con la pestaña", menu);
+                return self.show_palette(
+                    tr("what to do with the tab", "qué hago con la pestaña"),
+                    menu,
+                );
             }
             Action::RenameTab => {
                 if let Some(id) = self.tabs.get(self.current).map(|t| t.term.id) {
@@ -1506,7 +1561,7 @@ impl App {
         let submitted = match editor::submit(self.mode, &line) {
             // A block alone is a question too: the default one.
             Submit::Nothing if attached.is_some() => {
-                Submit::Prompt(attach::DEFAULT_QUESTION.into())
+                Submit::Prompt(attach::default_question().into())
             }
             submitted => submitted,
         };
@@ -1563,18 +1618,23 @@ impl App {
         let Target::Ssh(host) = &tab.target else {
             match path.to_str().and_then(drop::typed) {
                 Some(text) => self.put(self.current, &text),
-                None => {
-                    self.notice("ese nombre de archivo tiene caracteres de control: no lo escribo")
-                }
+                None => self.notice(tr(
+                    "that file name has control characters: not typing it",
+                    "ese nombre de archivo tiene caracteres de control: no lo escribo",
+                )),
             }
             return Task::none();
         };
         if drop::remote_typed(&path).is_none() {
-            self.notice("ese nombre de archivo tiene caracteres de control: no lo subo");
+            self.notice(tr(
+                "that file name has control characters: not uploading it",
+                "ese nombre de archivo tiene caracteres de control: no lo subo",
+            ));
             return Task::none();
         }
         let (host, id) = (host.clone(), tab.term.id);
-        self.notice(format!(
+        self.notice(say!(
+            "uploading {} to {host}:~/{}…",
             "subiendo {} a {host}:~/{}…",
             path.display(),
             drop::UPLOADS
@@ -1774,7 +1834,10 @@ impl App {
                 operation::focus(Id::new(EDITOR))
             }
             BlockAction::Rerun if !tab.at_prompt() => {
-                self.notice("la terminal está ocupada: repite cuando vuelva el prompt");
+                self.notice(tr(
+                    "the terminal is busy: rerun it when the prompt is back",
+                    "la terminal está ocupada: repite cuando vuelva el prompt",
+                ));
                 Task::none()
             }
             BlockAction::Rerun => {
@@ -1902,8 +1965,7 @@ impl App {
                         .is_some_and(|s| s.target == Target::Local)
                 {
                     chat.feed.notice(
-                        "ojo: esta sesión trabajaba en un host SSH, pero aquí sus comandos \
-                         corren en este Mac",
+                        tr("careful: this session worked on an SSH host, but here its commands run on this Mac", "ojo: esta sesión trabajaba en un host SSH, pero aquí sus comandos corren en este Mac"),
                     );
                 }
             }
@@ -1937,8 +1999,7 @@ impl App {
     fn view(&self) -> Element<'_, Message> {
         let term: Element<'_, Message> = match self.tabs.get(self.current) {
             Some(tab) => iced_term::TerminalView::show(&tab.term).map(Message::Terminal),
-            None => text(format!(
-                "no pude abrir ninguna terminal con {}: revisa $SHELL. Tus pestañas siguen guardadas.",
+            None => text(say!("could not open any terminal with {}: check $SHELL. Your tabs are still saved.", "no pude abrir ninguna terminal con {}: revisa $SHELL. Tus pestañas siguen guardadas.",
                 self.shell
             ))
             .into(),
@@ -2015,14 +2076,25 @@ impl App {
                 .into()
         }))
         .spacing(2);
-        let mut help = "↑↓ elige   ↩ ejecuta   esc cierra".to_owned();
+        let mut help = tr(
+            "↑↓ choose   ↩ run   esc close",
+            "↑↓ elige   ↩ ejecuta   esc cierra",
+        )
+        .to_owned();
         if let Some(past) = &palette.past {
             if past.pending > 0 {
-                help = format!("buscando sesiones…   {help}");
+                help = say!(
+                    "looking for sessions…   {help}",
+                    "buscando sesiones…   {help}"
+                );
             } else if palette.found.is_empty() {
-                help = "ninguna sesión   esc cierra".into();
+                help = tr("no sessions   esc close", "ninguna sesión   esc cierra").into();
             } else {
-                help = format!("{} sesiones   {help}", palette.found.len());
+                help = say!(
+                    "{} sessions   {help}",
+                    "{} sesiones   {help}",
+                    palette.found.len()
+                );
             }
             for why in &past.failed {
                 help = format!("{help}\n{why}");
@@ -2048,7 +2120,7 @@ impl App {
     fn title_bar(&self) -> Element<'_, Message> {
         let bar = row![
             mouse_area(space::horizontal().height(Length::Fill)).on_press(Message::DragWindow),
-            button(text("⌘P acciones").size(style::small()))
+            button(text(tr("⌘P actions", "⌘P acciones")).size(style::small()))
                 .padding([3, 10])
                 .style(style::ghost(style::MUTED))
                 .on_press(Message::Run(Action::Palette)),
@@ -2066,7 +2138,9 @@ impl App {
     /// where it is.
     fn sidebar(&self) -> Element<'_, Message> {
         let head = row![
-            text("Pestañas").size(style::small()).color(style::MUTED),
+            text(tr("Tabs", "Pestañas"))
+                .size(style::small())
+                .color(style::MUTED),
             space::horizontal(),
             button(text("+").size(style::size()))
                 .padding([0, 8])
@@ -2102,7 +2176,7 @@ impl App {
     /// The name being typed for `what`, if it is that one's turn.
     fn rename_view(&self, what: Named) -> Option<Element<'_, Message>> {
         let renaming = self.renaming.as_ref().filter(|r| r.what == what)?;
-        let input = text_input("nombre", &renaming.name)
+        let input = text_input(tr("name", "nombre"), &renaming.name)
             .id(Id::new(RENAME))
             .on_input(Message::Name)
             .on_submit(Message::Named(true))
@@ -2122,9 +2196,9 @@ impl App {
         let mark = if !group.folded {
             None
         } else if inside().any(|t| !t.chat.asking.is_empty()) {
-            Some("✦ pide permiso".to_owned())
+            Some(tr("✦ needs permission", "✦ pide permiso").to_owned())
         } else if inside().any(|t| t.chat.busy) {
-            Some("✦ trabajando…".to_owned())
+            Some(tr("✦ working…", "✦ trabajando…").to_owned())
         } else {
             Some(inside().count().to_string())
         };
@@ -2151,10 +2225,13 @@ impl App {
         }
         let active = at == self.current;
         let (where_, color) = match (&tab.target, &tab.cwd) {
-            _ if !tab.chat.asking.is_empty() => ("✦ pide permiso".to_owned(), style::AGENT),
-            _ if tab.chat.busy => ("✦ trabajando…".to_owned(), style::AGENT),
+            _ if !tab.chat.asking.is_empty() => (
+                tr("✦ needs permission", "✦ pide permiso").to_owned(),
+                style::AGENT,
+            ),
+            _ if tab.chat.busy => (tr("✦ working…", "✦ trabajando…").to_owned(), style::AGENT),
             _ if tab.phase == Phase::Running && !tab.shown => {
-                ("● ejecutando".to_owned(), style::ACCENT)
+                (tr("● running", "● ejecutando").to_owned(), style::ACCENT)
             }
             (Target::Ssh(host), _) if tab.name.is_some() => (format!("ssh {host}"), style::MUTED),
             (Target::Ssh(_), _) => ("ssh".to_owned(), style::MUTED),
@@ -2258,7 +2335,11 @@ impl App {
         }
         Some(
             container(
-                column![text(format!("¿Permitir {}?", ask.title)).size(13), options].spacing(8),
+                column![
+                    text(say!("Allow {}?", "¿Permitir {}?", ask.title)).size(13),
+                    options
+                ]
+                .spacing(8),
             )
             .padding(12)
             .width(Length::Fill)
@@ -2275,17 +2356,27 @@ impl App {
             (Some(s), _) => (
                 format!(
                     "{} · {}",
-                    s.profile.as_deref().unwrap_or("arrancando…"),
+                    s.profile
+                        .as_deref()
+                        .unwrap_or(tr("starting…", "arrancando…")),
                     s.target
                 ),
                 style::AGENT,
             ),
             (None, Some(s)) => (
-                format!("{} · se retoma al escribir", s.profile),
+                say!(
+                    "{} · resumes when you type",
+                    "{} · se retoma al escribir",
+                    s.profile
+                ),
                 style::MUTED,
             ),
             (None, None) => (
-                format!("{} · conversación nueva", self.account()),
+                say!(
+                    "{} · new conversation",
+                    "{} · conversación nueva",
+                    self.account()
+                ),
                 style::MUTED,
             ),
         };
@@ -2298,11 +2389,11 @@ impl App {
             .padding(0)
             .style(style::ghost(color))
             .on_press(Message::Run(Action::Accounts)),
-            button(text("sesiones").size(style::small()))
+            button(text(tr("sessions", "sesiones")).size(style::small()))
                 .padding([1, 6])
                 .style(style::ghost(style::MUTED))
                 .on_press(Message::Run(Action::Past)),
-            button(text("nueva sesión").size(style::small()))
+            button(text(tr("new session", "nueva sesión")).size(style::small()))
                 .padding([1, 6])
                 .style(style::ghost(style::MUTED))
                 .on_press(Message::Run(Action::NewSession)),
@@ -2317,13 +2408,23 @@ impl App {
             Mode::Shell => (
                 "❯ terminal",
                 style::ACCENT,
-                "comando para la pestaña actual",
+                tr(
+                    "command for the current tab",
+                    "comando para la pestaña actual",
+                ),
             ),
-            Mode::Agent if self.busy() => ("✦ agente", style::AGENT, "trabajando…"),
-            Mode::Agent => (
-                "✦ agente",
+            Mode::Agent if self.busy() => (
+                tr("✦ agent", "✦ agente"),
                 style::AGENT,
-                "pide algo, /team <tarea> o /switch <perfil>",
+                tr("working…", "trabajando…"),
+            ),
+            Mode::Agent => (
+                tr("✦ agent", "✦ agente"),
+                style::AGENT,
+                tr(
+                    "ask for something, /team <task> or /switch <profile>",
+                    "pide algo, /team <tarea> o /switch <perfil>",
+                ),
             ),
         };
         let chip = button(text(label).size(style::small()).color(color))
@@ -2523,7 +2624,8 @@ fn menu_view(menu: &Menu) -> Element<'_, Message> {
             .on_press(Message::MenuTake(Some(at)))
             .into()
     }));
-    let help = format!(
+    let help = say!(
+        "{} of {}   ⇥ ↑↓ choose   ↩ complete   esc close",
         "{} de {}   ⇥ ↑↓ elige   ↩ completa   esc cierra",
         menu.selected + 1,
         items.len()
@@ -2591,9 +2693,9 @@ fn card(at: usize, entry: &Entry) -> Element<'_, Message> {
 /// Another agent working for this one: who, on what, and how it went.
 fn helper_card(at: usize, helper: &Helper) -> Element<'_, Message> {
     let (color, status) = match &helper.state {
-        HelperState::Working(_) => (style::WARN, "trabajando"),
-        HelperState::Done(_) => (style::OK, "listo"),
-        HelperState::Failed(_) => (style::FAIL, "sin resultado"),
+        HelperState::Working(_) => (style::WARN, tr("working", "trabajando")),
+        HelperState::Done(_) => (style::OK, tr("done", "listo")),
+        HelperState::Failed(_) => (style::FAIL, tr("no result", "sin resultado")),
     };
     let small = |label, message| {
         button(text(label).size(style::small()))
@@ -2616,11 +2718,15 @@ fn helper_card(at: usize, helper: &Helper) -> Element<'_, Message> {
             .padding([0, 6])
             .style(style::chip(color)),
         small(
-            if helper.open { "menos" } else { "ver" },
+            if helper.open {
+                tr("less", "menos")
+            } else {
+                tr("view", "ver")
+            },
             Message::HelperOpen(at)
         ),
     ]
-    .push(working.then(|| small("parar", Message::HelperStop(helper.id))))
+    .push(working.then(|| small(tr("stop", "parar"), Message::HelperStop(helper.id))))
     .spacing(8)
     .align_y(iced::Alignment::Center);
     let line = |t: &str| text(t.to_owned()).size(style::small()).color(style::MUTED);
@@ -2716,13 +2822,13 @@ fn block_card(seq: u64, block: &Block, home: &Path) -> Element<'static, Message>
             .style(style::ghost(style::TEXT))
             .on_press(Message::Block(seq, action))
     };
-    let mut actions = row![action("copiar", BlockAction::Copy)].spacing(2);
+    let mut actions = row![action(tr("copy", "copiar"), BlockAction::Copy)].spacing(2);
     if !block.command.is_empty() {
         actions = actions
-            .push(action("editar", BlockAction::Edit))
-            .push(action("repetir", BlockAction::Rerun));
+            .push(action(tr("edit", "editar"), BlockAction::Edit))
+            .push(action(tr("rerun", "repetir"), BlockAction::Rerun));
     }
-    actions = actions.push(action("preguntar", BlockAction::Ask));
+    actions = actions.push(action(tr("ask", "preguntar"), BlockAction::Ask));
     let top = container(container(actions).padding(2).style(style::floating))
         .width(Length::Fill)
         .align_x(iced::Alignment::End)
@@ -2758,20 +2864,47 @@ fn welcome() -> Element<'static, Message> {
             space::vertical().height(16),
             // Left-aligned in its own column, so keys and words line up.
             column![
-                key("⌘I", "agente o terminal en el editor"),
+                key(
+                    "⌘I",
+                    tr(
+                        "agent or terminal in the editor",
+                        "agente o terminal en el editor"
+                    )
+                ),
                 key(
                     "⇥  →  /",
-                    "en la terminal: completar, sugerencia, más usados"
+                    tr(
+                        "in the terminal: complete, suggestion, most used",
+                        "en la terminal: completar, sugerencia, más usados"
+                    )
                 ),
-                key("⌘P", "acciones, ssh <host>"),
-                key("⌘T  ⌘W", "abrir y cerrar pestaña"),
-                key("⌘1-9", "ir a una pestaña"),
-                key("⌘G", "nombre y grupo de la pestaña"),
-                key("⌘J", "mostrar u ocultar al agente"),
-                key("⌘E", "ver la terminal viva"),
-                key("⌘K", "limpiar la pestaña"),
-                key("⌘U", "elegir o añadir cuenta del agente"),
-                key("⌘Y", "sesiones pasadas del agente"),
+                key("⌘P", tr("actions, ssh <host>", "acciones, ssh <host>")),
+                key(
+                    "⌘T  ⌘W",
+                    tr("open and close a tab", "abrir y cerrar pestaña")
+                ),
+                key("⌘1-9", tr("go to a tab", "ir a una pestaña")),
+                key(
+                    "⌘G",
+                    tr("the tab's name and group", "nombre y grupo de la pestaña")
+                ),
+                key(
+                    "⌘J",
+                    tr("show or hide the agent", "mostrar u ocultar al agente")
+                ),
+                key("⌘E", tr("show the live terminal", "ver la terminal viva")),
+                key("⌘K", tr("clear the tab", "limpiar la pestaña")),
+                key(
+                    "⌘U",
+                    tr(
+                        "choose or add an agent account",
+                        "elegir o añadir cuenta del agente"
+                    )
+                ),
+                key(
+                    "⌘Y",
+                    tr("past agent sessions", "sesiones pasadas del agente")
+                ),
             ]
             .spacing(6),
         ]

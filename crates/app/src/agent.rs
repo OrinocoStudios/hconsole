@@ -1,11 +1,12 @@
 //! The agent session on its own thread: the GUI sends [`Command`]s and gets
 //! [`Note`]s back. Permission requests wait for the user's answer.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 pub use acp::driver::Saved;
 use acp::driver::{
@@ -13,8 +14,9 @@ use acp::driver::{
 };
 use acp::past::Past;
 use acp::rpc::{Connection, Handler, RpcError};
+use acp::team::{Team, TeamEvent};
 use config::{Agent, Config, Profile};
-use harness::launch::{Dirs, Remote, Request, prepare};
+use harness::launch::{Dirs, Remote, Request, Role, TeamServer, prepare};
 use harness::skills;
 use serde_json::Value;
 
@@ -33,6 +35,8 @@ pub enum Note {
     /// and switches move it.
     Session(Saved),
     Event(Event),
+    /// How the helpers it gave tasks to are doing.
+    Team(TeamEvent),
     Permission(Ask, Reply),
     /// The last command finished.
     Done(Result<(), String>),
@@ -60,7 +64,17 @@ pub struct Settings {
     pub first: Option<String>,
     /// A session from an earlier run to pick up.
     pub saved: Option<Saved>,
+    /// The only accounts it may use, by name; all of them when unset.
+    pub allowed: Option<Vec<String>>,
+    /// The accounts signed in to, which can help the one it is on.
+    pub helpers: Vec<String>,
+    /// The `orinoco-remote` binary, which agents reach the team through.
+    pub team_program: PathBuf,
 }
+
+/// How long an agent's call to its team waits: some give up on a tool
+/// after a minute.
+const TEAM_PATIENCE: Duration = Duration::from_secs(45);
 
 /// Starts the session on its own thread. Dropping the returned sender ends
 /// it, and the agents with it.
@@ -78,8 +92,38 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         remote,
         first,
         saved,
+        allowed,
+        helpers,
+        team_program,
     } = settings;
-    let profiles = config.profiles();
+    let mut profiles = config.profiles();
+    profiles.retain(|p| allowed.as_ref().is_none_or(|names| names.contains(&p.name)));
+    let mut members = profiles.clone();
+    members.retain(|p| helpers.contains(&p.name));
+    if in_temp(&cwd) {
+        members.retain(|p| p.agent != Agent::Grok);
+    }
+    // Over SSH there is none yet: the remote tools can write.
+    let team = (remote.is_none() && members.len() > 1).then(|| {
+        let start = launcher(config.clone(), dirs.clone(), cwd.clone(), None, |_| {
+            Role::Helper
+        });
+        let tell = notify.clone();
+        Team::open(
+            Box::new(move |profile, handler| start.launch(profile, handler)),
+            members,
+            cwd.clone(),
+            Box::new(move |event| tell(Note::Team(event))),
+            TEAM_PATIENCE,
+        )
+    });
+    let team = match team.transpose() {
+        Ok(team) => team.map(Arc::new),
+        Err(e) => {
+            notify(Note::Event(Event::Notice(format!("sin equipo: {e}"))));
+            None
+        }
+    };
     let mut order = config.relay_order();
     order.retain(|name| profiles.iter().any(|p| &p.name == name));
     let accounts = Accounts {
@@ -87,7 +131,16 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         order,
         first,
     };
-    let launcher = launcher(config, dirs, cwd.clone(), remote);
+    let leading = team.clone();
+    let launcher = launcher(config, dirs, cwd.clone(), remote, move |profile| {
+        Role::Lead(leading.as_ref().map(|team| {
+            team.led_by(&profile.name);
+            TeamServer {
+                program: team_program.clone(),
+                socket: team.socket().to_owned(),
+            }
+        }))
+    });
     let (events, received) = mpsc::channel();
     let forward = notify.clone();
     thread::spawn(move || received.into_iter().for_each(|e| forward(Note::Event(e))));
@@ -116,19 +169,48 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
                 driver.switch(&name)
             }
         };
-        notify(Note::Session(driver.session()));
+        let now = driver.session();
+        // A switch that failed left another name there.
+        if let Some(team) = &team {
+            team.led_by(&now.profile);
+        }
+        notify(Note::Session(now));
         notify(Note::Done(outcome.map_err(|e| e.to_string())));
     }
+}
+
+/// Whether `dir` is one Grok can write to even when told to only read: its
+/// sandbox leaves the temporary folders open.
+fn in_temp(dir: &Path) -> bool {
+    let real = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    let dir = real(dir);
+    [
+        Path::new("/tmp"),
+        Path::new("/var/folders"),
+        &std::env::temp_dir(),
+    ]
+    .into_iter()
+    .any(|temp| dir.starts_with(real(temp)))
 }
 
 /// The sessions `profile` had before, as its agent lists them.
 pub fn past(config: Config, dirs: Dirs, profile: &Profile) -> Result<Vec<Past>, String> {
     let cwd = dirs.user_home.clone();
-    acp::past::list(&launcher(config, dirs, cwd, None), profile).map_err(|e| e.to_string())
+    acp::past::list(
+        &launcher(config, dirs, cwd, None, |_| Role::Lead(None)),
+        profile,
+    )
+    .map_err(|e| e.to_string())
 }
 
-/// Starts agents in `cwd` the way the harness prepares them.
-fn launcher(config: Config, dirs: Dirs, cwd: PathBuf, remote: Option<Remote>) -> impl Launcher {
+/// Starts agents in `cwd` the way the harness prepares them for their role.
+fn launcher(
+    config: Config,
+    dirs: Dirs,
+    cwd: PathBuf,
+    remote: Option<Remote>,
+    role: impl Fn(&Profile) -> Role,
+) -> impl Launcher {
     let skills = skills::discover(&skills::user_roots(&dirs.user_home));
     let preamble = config
         .harness
@@ -148,6 +230,7 @@ fn launcher(config: Config, dirs: Dirs, cwd: PathBuf, remote: Option<Remote>) ->
             _ => Vec::new(),
         };
         let request = Request {
+            role: role(profile),
             base_preamble: &preamble,
             skills: &skills,
             disabled_skills: &skills_config.disabled,
@@ -212,6 +295,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn temporary_folders_are_told_by_their_real_path() {
+        assert!(in_temp(Path::new("/tmp")));
+        assert!(in_temp(&std::env::temp_dir()));
+        assert!(!in_temp(Path::new("/usr")));
+    }
 
     #[test]
     fn reads_what_a_permission_request_asks() {

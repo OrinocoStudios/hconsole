@@ -28,6 +28,10 @@ pub enum Action {
     Profile(String),
     /// Pick an account from a list (⌘U).
     Accounts,
+    /// Pick which accounts the current tab's conversation may use.
+    TabAccounts,
+    /// Let the current tab use this account, or no longer.
+    Allow(String),
     /// Set up another account for this agent and sign in to it.
     AddAccount(config::Agent),
     /// List the agent's past sessions (⌘Y).

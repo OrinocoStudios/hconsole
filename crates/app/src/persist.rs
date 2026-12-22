@@ -10,7 +10,7 @@ use iced_term::blocks::Block;
 use serde::{Deserialize, Serialize};
 
 use crate::editor::Mode;
-use crate::feed::{Entry, Feed, settled};
+use crate::feed::{Entry, Feed, Helper, HelperState, settled};
 use crate::groups::{Group, GroupId};
 use crate::setup::Target;
 
@@ -55,6 +55,9 @@ pub struct SavedTab {
     pub session: Option<SavedSession>,
     /// The agent was mid-answer.
     pub busy: bool,
+    /// The only accounts its conversation may use, if limited.
+    #[serde(default)]
+    pub allowed: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +92,15 @@ pub fn save_feed(feed: &Feed) -> Vec<SavedEntry> {
             title: title.clone(),
             status: status.clone(),
         },
+        Entry::Helper(helper) => SavedEntry::Helper {
+            to: helper.to.clone(),
+            task: helper.task.clone(),
+            outcome: match &helper.state {
+                HelperState::Working(_) => Err("interrumpido".into()),
+                HelperState::Done(reply) => Ok(reply.text.clone()),
+                HelperState::Failed(why) => Err(why.clone()),
+            },
+        },
     };
     feed.entries.iter().map(entry).collect()
 }
@@ -103,6 +115,16 @@ pub fn load_feed(saved: Vec<SavedEntry>) -> Feed {
             title,
             status: settled(status),
         },
+        SavedEntry::Helper { to, task, outcome } => Entry::Helper(Helper {
+            id: 0,
+            to,
+            task,
+            state: match outcome {
+                Ok(reply) => HelperState::Done(reply.as_str().into()),
+                Err(why) => HelperState::Failed(why),
+            },
+            open: false,
+        }),
     };
     Feed {
         entries: saved.into_iter().map(entry).collect(),
@@ -118,6 +140,11 @@ pub enum SavedEntry {
         id: String,
         title: String,
         status: String,
+    },
+    Helper {
+        to: String,
+        task: String,
+        outcome: Result<String, String>,
     },
     Notice(String),
 }
@@ -190,6 +217,11 @@ mod tests {
                     feed: vec![
                         SavedEntry::User("hola".into()),
                         SavedEntry::Agent("**hola**".into()),
+                        SavedEntry::Helper {
+                            to: "codex".into(),
+                            task: "revisa".into(),
+                            outcome: Ok("bien".into()),
+                        },
                     ],
                     session: Some(SavedSession {
                         profile: "claude".into(),
@@ -197,6 +229,7 @@ mod tests {
                         cwd: "/tmp".into(),
                     }),
                     busy: true,
+                    allowed: Some(vec!["claude".into()]),
                 },
                 SavedTab {
                     target: Target::Ssh("homelab".into()),
@@ -209,6 +242,7 @@ mod tests {
                     feed: Vec::new(),
                     session: None,
                     busy: false,
+                    allowed: None,
                 },
             ],
         }

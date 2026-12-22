@@ -150,9 +150,27 @@ impl Connection {
         })
     }
 
+    pub(crate) fn closer(&self) -> Closer {
+        Closer(self.waiting.clone())
+    }
+
     /// Makes every request from here on fail after `patience`.
     pub fn give_up_after(&mut self, patience: Duration) {
         self.patience = Some(patience);
+    }
+}
+
+/// Ends a connection's requests from another thread.
+#[derive(Clone)]
+pub(crate) struct Closer(Waiting);
+
+impl Closer {
+    /// The requests in flight, and any later one, fail as if the agent had
+    /// gone.
+    pub(crate) fn close(&self) {
+        for (_, answer) in self.0.lock().unwrap().take().into_iter().flatten() {
+            let _ = answer.send(Err(RpcError::closed()));
+        }
     }
 }
 

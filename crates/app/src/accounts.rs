@@ -51,6 +51,26 @@ pub fn list(config: &Config, user_home: &Path) -> Vec<Account> {
     config.profiles().into_iter().map(account).collect()
 }
 
+/// `allowed` with `name` switched on or off, out of `all`; `None` is no
+/// limit. The last one cannot go.
+pub fn toggled(
+    allowed: Option<&[String]>,
+    name: &str,
+    all: &[String],
+) -> Result<Option<Vec<String>>, &'static str> {
+    let is_in = |n: &String| allowed.is_none_or(|names| names.contains(n));
+    let now: Vec<String> = all
+        .iter()
+        .filter(|n| is_in(n) != (*n == name))
+        .cloned()
+        .collect();
+    match now.len() {
+        0 => Err("la pestaña necesita al menos una cuenta"),
+        n if n == all.len() => Ok(None),
+        _ => Ok(Some(now)),
+    }
+}
+
 fn claude_address(path: &Path) -> Option<String> {
     let state: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     Some(state["oauthAccount"]["emailAddress"].as_str()?.to_owned())
@@ -145,6 +165,15 @@ mod tests {
             agent: Agent::Claude,
             home: Some(home.join(".claude-2")),
         }
+    }
+
+    #[test]
+    fn a_tab_is_limited_to_some_accounts_and_never_to_none() {
+        let all = ["claude".to_owned(), "codex".to_owned()];
+        let only = toggled(None, "codex", &all).unwrap();
+        assert_eq!(only, Some(vec!["claude".to_owned()]));
+        assert!(toggled(only.as_deref(), "claude", &all).is_err());
+        assert_eq!(toggled(only.as_deref(), "codex", &all), Ok(None));
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub const READ_SKILL_TOOL: &str = "read_skill";
 /// Env var telling `orinoco-remote` the enabled skills, as `{name: SKILL.md path}`.
 pub const SKILLS_ENV: &str = "ORINOCO_SKILLS";
 
+#[derive(Debug, Clone)]
 pub struct Dirs {
     /// The user's home, holding `.codex` and `.grok`.
     pub user_home: PathBuf,
@@ -42,7 +43,26 @@ pub struct Dirs {
     pub adapters: Option<PathBuf>,
 }
 
+/// Where an agent finds the team it can hand tasks to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeamServer {
+    /// The `orinoco-remote` binary, which carries MCP to the socket.
+    pub program: PathBuf,
+    pub socket: PathBuf,
+}
+
+/// What an agent is started for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Role {
+    /// The user talks to it; it may have a team.
+    Lead(Option<TeamServer>),
+    /// Another agent gave it a task: it reads, and can change nothing. No
+    /// MCP servers, as those can act; no skills, to spare tokens.
+    Helper,
+}
+
 pub struct Request<'a> {
+    pub role: Role,
     pub base_preamble: &'a str,
     /// Every discovered skill; `disabled_skills` says which ones are off.
     pub skills: &'a [Skill],
@@ -79,7 +99,18 @@ pub struct LaunchSpec {
 pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<LaunchSpec> {
     let agent = profile.agent;
     let over_ssh = request.remote.is_some();
-    let enabled = skills::enabled(request.skills, request.disabled_skills);
+    let helper = request.role == Role::Helper;
+    if helper && over_ssh {
+        return Err(io::Error::other(
+            "los ayudantes del equipo aún no trabajan por SSH",
+        ));
+    }
+    let enabled_mcps = if helper { &[] } else { request.enabled_mcps };
+    let enabled = if helper {
+        Vec::new()
+    } else {
+        skills::enabled(request.skills, request.disabled_skills)
+    };
     let indexed = || {
         let from = if over_ssh {
             SkillsFrom::ReadSkillTool
@@ -88,12 +119,20 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
         };
         preamble::build(request.base_preamble, &enabled, from)
     };
-    let remote = || -> Vec<Value> {
-        request
-            .remote
-            .iter()
-            .map(|r| remote_server(r, &enabled))
-            .collect()
+    // A helper's private home is apart, so its sessions stay off the
+    // user's list. The lead's keeps its name: its sessions are there.
+    let kind = &match helper {
+        true => format!("{}-helper", agent.name()),
+        false => agent.name().to_owned(),
+    };
+    // The servers of our own.
+    let ours = || -> Vec<Value> {
+        let remote = request.remote.iter().map(|r| remote_server(r, &enabled));
+        let team = match &request.role {
+            Role::Lead(Some(team)) => Some(team_server(team)),
+            _ => None,
+        };
+        remote.chain(team).collect()
     };
     Ok(match agent {
         Agent::Claude => {
@@ -101,12 +140,20 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
             if over_ssh {
                 options["disallowedTools"] = json!(CLAUDE_NATIVE_TOOLS);
             }
+            if helper {
+                options["tools"] = json!(["Read", "Grep", "Glob"]);
+                // Its sessions are not the user's: they stay off the list.
+                options["persistSession"] = json!(false);
+            }
+            if let Role::Lead(Some(_)) = &request.role {
+                options["allowedTools"] = json!([format!("mcp__{TEAM_SERVER}")]);
+            }
             let mut env = claude_account(profile, dirs)?;
             // claude.ai connectors (Gmail, Slack, …) come with the account,
             // not the settings: only `[mcps] enabled` may add tools.
             env.push(("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()));
-            let (mut servers, notes) = claude_mcps(&dirs.user_home, request.enabled_mcps);
-            servers.splice(0..0, remote());
+            let (mut servers, notes) = claude_mcps(&dirs.user_home, enabled_mcps);
+            servers.splice(0..0, ours());
             LaunchSpec {
                 program: adapter(dirs, "claude-agent-acp"),
                 env,
@@ -116,14 +163,14 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
                     "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": indexed()}]},
                     "_meta": {"claudeCode": {"options": options}},
                 }),
-                mode: request.claude_mode.map(str::to_owned),
+                mode: request.claude_mode.filter(|_| !helper).map(str::to_owned),
                 ..LaunchSpec::default()
             }
         }
         Agent::Codex => {
             let account = account_dir(profile, dirs);
-            let home = home_dir(dirs, agent.name(), (request.enabled_mcps, &account));
-            codex_home::prepare(&home, &account, request.enabled_mcps)?;
+            let home = home_dir(dirs, kind, (enabled_mcps, &account));
+            codex_home::prepare(&home, &account, enabled_mcps)?;
             let mut config = json!({ "developer_instructions": indexed() });
             if over_ssh {
                 config["features"] = json!({"shell_tool": false, "unified_exec": false, "apply_patch_freeform": false});
@@ -134,7 +181,9 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
                     ("CODEX_HOME".into(), home.display().to_string()),
                     ("CODEX_CONFIG".into(), config.to_string()),
                 ],
-                session_new: json!({ "mcpServers": remote() }),
+                session_new: json!({ "mcpServers": ours() }),
+                // Its sandbox, and no approval that could lift it.
+                mode: helper.then(|| "read-only".into()),
                 ..LaunchSpec::default()
             }
         }
@@ -148,17 +197,23 @@ pub fn prepare(profile: &Profile, dirs: &Dirs, request: &Request) -> io::Result<
                 preamble: &preamble::build(request.base_preamble, &[], SkillsFrom::Files),
                 disabled_skills: request.disabled_skills,
                 process_plugins: request.grok_process_plugins,
-                enabled_mcps: request.enabled_mcps,
+                enabled_mcps,
             };
             let account = account_dir(profile, dirs);
-            let home = home_dir(dirs, agent.name(), (&setup, &account));
+            let home = home_dir(dirs, kind, (&setup, &account));
             grok_home::prepare(&home, &account, &setup)?;
+            let mut env = vec![("GROK_HOME".into(), home.display().to_string())];
+            if helper {
+                // Checked 2026-12-22: holds for its tools and its shell,
+                // except in temp folders, which the profile leaves writable.
+                env.push(("GROK_SANDBOX".into(), "read-only".into()));
+            }
             LaunchSpec {
                 program: "grok".into(),
                 args: vec!["agent".into(), "stdio".into()],
-                env: vec![("GROK_HOME".into(), home.display().to_string())],
+                env,
                 auth_method: Some("grok.com".into()),
-                session_new: json!({ "mcpServers": [] }),
+                session_new: json!({ "mcpServers": ours() }),
                 ..LaunchSpec::default()
             }
         }
@@ -310,6 +365,18 @@ const CLAUDE_NATIVE_TOOLS: &[&str] = &[
     "LS",
 ];
 
+/// The team's name as an MCP server.
+const TEAM_SERVER: &str = "equipo";
+
+fn team_server(team: &TeamServer) -> Value {
+    json!({
+        "name": TEAM_SERVER,
+        "command": team.program.display().to_string(),
+        "args": ["--team", team.socket.display().to_string()],
+        "env": [],
+    })
+}
+
 /// The `orinoco-remote` MCP server, as ACP's `session/new` takes it.
 fn remote_server(remote: &Remote, skills: &[&Skill]) -> Value {
     let files: serde_json::Map<String, Value> = skills
@@ -363,6 +430,7 @@ mod tests {
 
     fn request<'a>(f: &'a Fixture, disabled: &'a [String], remote: bool) -> Request<'a> {
         Request {
+            role: Role::Lead(None),
             base_preamble: "Start with [OH].",
             skills: &f.skills,
             disabled_skills: disabled,
@@ -382,6 +450,81 @@ mod tests {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn a_lead_gets_its_team_as_a_server() {
+        let f = fixture();
+        for agent in Agent::ALL {
+            let mut request = request(&f, &[], false);
+            request.role = Role::Lead(Some(TeamServer {
+                program: "/bin/orinoco-remote".into(),
+                socket: "/tmp/t/s".into(),
+            }));
+            let s = prepare(&Profile::of(agent), &f.dirs, &request).unwrap();
+            let server = &s.session_new["mcpServers"][0];
+            assert_eq!(server["name"], "equipo", "{agent:?}");
+            assert_eq!(server["args"], json!(["--team", "/tmp/t/s"]));
+        }
+    }
+
+    #[test]
+    fn a_helper_can_only_read_and_has_no_servers_or_skills() {
+        let f = fixture();
+        let enabled = ["obsidian".to_owned()];
+        let spec = |agent| {
+            let mut request = request(&f, &[], false);
+            request.role = Role::Helper;
+            request.enabled_mcps = &enabled;
+            request.claude_mode = Some("bypassPermissions");
+            let s = prepare(&Profile::of(agent), &f.dirs, &request).unwrap();
+            assert_eq!(s.session_new["mcpServers"], json!([]), "{agent:?}");
+            assert!(s.notes.is_empty());
+            s
+        };
+        let claude = spec(Agent::Claude);
+        let options = &claude.session_new["_meta"]["claudeCode"]["options"];
+        assert_eq!(options["tools"], json!(["Read", "Grep", "Glob"]));
+        assert_eq!(claude.mode, None);
+        assert!(
+            !claude.session_new["systemPrompt"]
+                .to_string()
+                .contains("video")
+        );
+        assert_eq!(spec(Agent::Codex).mode.as_deref(), Some("read-only"));
+        assert_eq!(env(&spec(Agent::Grok), "GROK_SANDBOX"), Some("read-only"));
+    }
+
+    #[test]
+    fn a_helper_has_a_home_apart_and_the_lead_keeps_its_own() {
+        let f = fixture();
+        for (agent, var) in [(Agent::Codex, "CODEX_HOME"), (Agent::Grok, "GROK_HOME")] {
+            let home = |role| {
+                let mut request = request(&f, &[], false);
+                request.role = role;
+                let s = prepare(&Profile::of(agent), &f.dirs, &request).unwrap();
+                let home = PathBuf::from(env(&s, var).unwrap());
+                home.file_name().unwrap().to_str().unwrap().to_owned()
+            };
+            let team = TeamServer {
+                program: "/bin/x".into(),
+                socket: "/tmp/s".into(),
+            };
+            let lead = home(Role::Lead(None));
+            assert!(lead.starts_with(&format!("{}-home-", agent.name())));
+            assert_eq!(lead, home(Role::Lead(Some(team))));
+            assert!(home(Role::Helper).starts_with(&format!("{}-helper-home-", agent.name())));
+        }
+    }
+
+    #[test]
+    fn a_helper_does_not_start_over_ssh() {
+        let f = fixture();
+        let mut request = request(&f, &[], true);
+        request.role = Role::Helper;
+        for agent in Agent::ALL {
+            assert!(prepare(&Profile::of(agent), &f.dirs, &request).is_err());
+        }
     }
 
     #[test]

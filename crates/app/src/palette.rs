@@ -62,6 +62,10 @@ pub fn tab_menu(groups: &[Group], own: Option<GroupId>) -> Vec<Item> {
         ));
         items.extend(group_menu(group));
     }
+    items.push(item(
+        "Cuentas permitidas en la pestaña".into(),
+        Action::TabAccounts,
+    ));
     items.push(item("Cerrar la pestaña".into(), Action::CloseTab));
     items
 }
@@ -99,6 +103,17 @@ pub fn accounts(accounts: &[Account], active: &str) -> Vec<Item> {
         .chain(others)
         .map(account)
         .chain(add)
+        .collect()
+}
+
+/// The accounts as switches for the current tab.
+pub fn allowed(accounts: &[Account], allowed: impl Fn(&str) -> bool) -> Vec<Item> {
+    accounts
+        .iter()
+        .map(|a| Item {
+            label: format!("{} {}", if allowed(&a.name) { "☑" } else { "☐" }, a.label()),
+            action: Action::Allow(a.name.clone()),
+        })
         .collect()
 }
 

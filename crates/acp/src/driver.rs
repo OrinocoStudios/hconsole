@@ -15,7 +15,7 @@ use harness::launch::LaunchSpec;
 use harness::relay::{self, Why};
 use serde_json::{Value, json};
 
-use crate::rpc::{Connection, Handler, RpcError};
+use crate::rpc::{Closer, Connection, Handler, RpcError};
 
 /// What the user sees happen.
 #[derive(Debug, Clone, PartialEq)]
@@ -309,6 +309,11 @@ impl<L: Launcher> Driver<L> {
                 });
             }
         }
+    }
+
+    /// Ends the active agent's requests from another thread.
+    pub(crate) fn closer(&self) -> Closer {
+        self.live.connection.closer()
     }
 
     /// Starts `profile`, resuming the active conversation when it can.

@@ -18,7 +18,7 @@ use std::thread;
 use acp::driver::{Accounts, Driver, Event, Launched};
 use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Profile};
-use harness::launch::{Dirs, Remote, Request, prepare};
+use harness::launch::{Dirs, Remote, Request, Role, prepare};
 use harness::skills;
 use serde_json::Value;
 
@@ -71,6 +71,7 @@ fn main() {
             disabled_skills: &[],
             enabled_mcps: &enabled_mcps,
             grok_process_plugins: &[],
+            role: Role::Lead(None),
             claude_mode: None,
             remote: remote.clone(),
         };

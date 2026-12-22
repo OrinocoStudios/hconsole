@@ -50,6 +50,14 @@ pub fn took(took: std::time::Duration) -> String {
     }
 }
 
+/// The first `max` characters of `text`, with a mark when more follow.
+pub fn head(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
 /// `text` cut to its last `max` characters, `…` marking the cut: a path's
 /// end says more than its start.
 pub fn tail(text: &str, max: usize) -> String {

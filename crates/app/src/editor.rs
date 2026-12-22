@@ -64,6 +64,18 @@ pub fn submit(mode: Mode, line: &str) -> Submit {
     }
 }
 
+/// `/equipo <tarea>` spelled out for the agent; any other prompt as it is.
+pub fn for_the_agent(prompt: &str) -> String {
+    match prompt.strip_prefix("/equipo ").map(str::trim) {
+        Some(task) if !task.is_empty() => format!(
+            "Use your team for this: split it with the `delegate` tool of the `equipo` server \
+             among the agents it lists, wait for them all, then compare what they say and give \
+             me your conclusion, naming who said what where they differ.\n\n{task}"
+        ),
+        _ => prompt.to_owned(),
+    }
+}
+
 /// Commands sent from the editor, oldest first, browsed with Up and Down.
 #[derive(Debug, Default)]
 pub struct History {
@@ -140,6 +152,13 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equipo_asks_for_the_team() {
+        let sent = for_the_agent("/equipo revisa el login");
+        assert!(sent.contains("`delegate`") && sent.ends_with("revisa el login"));
+        assert_eq!(for_the_agent("revisa el equipo"), "revisa el equipo");
+    }
 
     #[test]
     fn a_multi_line_command_is_pasted_whole_where_paste_is_on() {

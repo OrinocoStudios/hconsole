@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use config::{Agent, Profile};
-use harness::launch::{Dirs, Request, prepare};
+use harness::launch::{Dirs, Request, Role, prepare};
 
 fn list(var: &str) -> Vec<String> {
     std::env::var(var)
@@ -42,6 +42,7 @@ fn main() {
         disabled_skills: &list("DISABLED"),
         enabled_mcps: &list("ENABLED_MCPS"),
         grok_process_plugins: &harness::grok_home::process_plugins(&inspect),
+        role: Role::Lead(None),
         claude_mode: None,
         remote: None,
     };

@@ -2,6 +2,7 @@
 //! its tool calls and notices about relays, built from driver events.
 
 use acp::driver::Event;
+use acp::team::TeamEvent;
 use harness::handoff::last_request;
 use harness::relay::Why;
 use iced::widget::markdown;
@@ -16,7 +17,28 @@ pub enum Entry {
         title: String,
         status: String,
     },
+    /// Another agent, on its own account, working for this one.
+    Helper(Helper),
     Notice(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Helper {
+    /// Its number in this run; 0 once it belongs to an earlier one.
+    pub id: u64,
+    pub to: String,
+    pub task: String,
+    pub state: HelperState,
+    /// The whole task and reply show, not just a line of each.
+    pub open: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum HelperState {
+    /// What it is doing now.
+    Working(String),
+    Done(Reply),
+    Failed(String),
 }
 
 /// An agent reply: its text, and the same text parsed as markdown as it
@@ -84,6 +106,47 @@ impl Feed {
 
     pub fn notice(&mut self, text: impl Into<String>) {
         self.entries.push(Entry::Notice(text.into()));
+    }
+
+    /// Follows a helper, on the entry it was given.
+    pub fn team(&mut self, event: TeamEvent) {
+        let (id, state) = match event {
+            TeamEvent::Asked { id, to, task, .. } => {
+                return self.entries.push(Entry::Helper(Helper {
+                    id,
+                    to,
+                    task,
+                    state: HelperState::Working(String::new()),
+                    open: false,
+                }));
+            }
+            TeamEvent::Step { id, what } => (id, HelperState::Working(what)),
+            TeamEvent::Done { id, outcome } => (
+                id,
+                match outcome {
+                    Ok(reply) => HelperState::Done(reply.as_str().into()),
+                    Err(why) => HelperState::Failed(why),
+                },
+            ),
+        };
+        let helper = self.entries.iter_mut().rev().find_map(|e| match e {
+            Entry::Helper(helper) if helper.id == id => Some(helper),
+            _ => None,
+        });
+        if let Some(helper) = helper {
+            helper.state = state;
+        }
+    }
+
+    /// Marks the helpers still at work as cut short: nobody follows them.
+    pub fn leave_helpers(&mut self) {
+        for entry in &mut self.entries {
+            if let Entry::Helper(helper) = entry
+                && matches!(helper.state, HelperState::Working(_))
+            {
+                helper.state = HelperState::Failed("interrumpido".into());
+            }
+        }
     }
 
     pub fn apply(&mut self, event: &Event) {
@@ -195,6 +258,37 @@ mod tests {
         update(
             json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
         )
+    }
+
+    #[test]
+    fn a_helper_is_one_entry_from_the_task_to_the_reply() {
+        let mut feed = Feed::default();
+        for (id, to) in [(1, "codex"), (2, "claude-2")] {
+            feed.team(TeamEvent::Asked {
+                id,
+                to: to.into(),
+                task: "revisa".into(),
+                stop: Default::default(),
+            });
+        }
+        feed.team(TeamEvent::Step {
+            id: 2,
+            what: "Read a.rs".into(),
+        });
+        feed.team(TeamEvent::Done {
+            id: 1,
+            outcome: Ok("bien".into()),
+        });
+        let states: Vec<_> = feed
+            .entries
+            .iter()
+            .map(|e| match e {
+                Entry::Helper(h) => &h.state,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(states[0], &HelperState::Done("bien".into()));
+        assert_eq!(states[1], &HelperState::Working("Read a.rs".into()));
     }
 
     #[test]

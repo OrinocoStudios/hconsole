@@ -2,10 +2,11 @@
 //! below it and one editor at the bottom that types into the terminal or
 //! talks to the agent (⌘I switches). `/cambiar <perfil>` moves the session.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
+use acp::team::{Stop, TeamEvent};
 use app::accounts;
 use app::action::Action;
 use app::agent::{self, Ask, Command, Note, Reply, Settings};
@@ -13,7 +14,7 @@ use app::attach::{self, Attached, tilde};
 use app::complete::{self, Found, Known, Place};
 use app::drop;
 use app::editor::{self, History, Mode, Submit};
-use app::feed::{Entry, Feed, worked_remotely};
+use app::feed::{Entry, Feed, Helper, HelperState, worked_remotely};
 use app::finder;
 use app::flow::{self, Segment};
 use app::git;
@@ -164,6 +165,8 @@ struct Tab {
     since: usize,
     /// This tab's own agent conversation.
     chat: Chat,
+    /// The only accounts it may use, by name; all of them when unset.
+    allowed: Option<Vec<String>>,
     /// A command to run at the shell's first prompt.
     at_start: Option<String>,
     /// When an SSH tab was opened again with the app.
@@ -183,8 +186,21 @@ struct Chat {
     /// Permission requests waiting for the user, oldest first.
     asking: VecDeque<(Ask, Reply)>,
     busy: bool,
+    /// Stops each helper at work, by its number.
+    helpers: HashMap<u64, Stop>,
     /// `saved` is a past session whose history the feed lacks.
     unseen: bool,
+}
+
+impl Chat {
+    /// Ends the session and its helpers, whose notes no longer count.
+    fn end_session(&mut self) {
+        self.session = None;
+        for (_, stop) in self.helpers.drain() {
+            stop.now();
+        }
+        self.feed.leave_helpers();
+    }
 }
 
 impl Tab {
@@ -341,6 +357,9 @@ enum Message {
     /// Take the completion on this row, or the one selected.
     MenuTake(Option<usize>),
     MenuClose,
+    /// Show the whole of a helper's task and reply, or a line of each.
+    HelperOpen(usize),
+    HelperStop(u64),
     /// A press on a tab of the sidebar.
     TabPressed(usize),
     /// A right press: what can be done with that tab, or group.
@@ -493,6 +512,7 @@ impl App {
         tab.since = saved.since;
         tab.chat.feed = persist::load_feed(saved.feed);
         tab.chat.saved = saved.session;
+        tab.allowed = saved.allowed;
         if saved.busy {
             tab.chat
                 .feed
@@ -513,6 +533,7 @@ impl App {
             feed: persist::save_feed(&tab.chat.feed),
             session: tab.chat.saved.clone(),
             busy: tab.chat.busy,
+            allowed: tab.allowed.clone(),
         });
         Workspace {
             current: self.current,
@@ -579,6 +600,7 @@ impl App {
                     attached: None,
                     since: 0,
                     chat: Chat::default(),
+                    allowed: None,
                     at_start: None,
                     reopened: None,
                 });
@@ -832,8 +854,11 @@ impl App {
                     .tabs
                     .iter()
                     .position(|t| t.chat.session.is_some() && t.chat.generation == generation);
-                if let Some(at) = owner {
-                    self.on_note(at, note);
+                match (owner, note) {
+                    (Some(at), note) => self.on_note(at, note),
+                    // Its conversation is gone: nobody would see it work.
+                    (None, Note::Team(TeamEvent::Asked { stop, .. })) => stop.now(),
+                    (None, _) => {}
                 }
             }
             Message::Answer(choice) => {
@@ -870,6 +895,18 @@ impl App {
                     return self.run(item.action);
                 }
             }
+            Message::HelperOpen(at) => {
+                if let Some(Entry::Helper(helper)) =
+                    self.chat_mut().and_then(|c| c.feed.entries.get_mut(at))
+                {
+                    helper.open = !helper.open;
+                }
+            }
+            Message::HelperStop(id) => {
+                if let Some(stop) = self.chat().and_then(|c| c.helpers.get(&id)) {
+                    stop.now();
+                }
+            }
             Message::Run(action) => return self.run(action),
             Message::ClosePalette => return self.close_palette(),
             Message::DragWindow => return window::latest().and_then(window::drag),
@@ -879,7 +916,7 @@ impl App {
 
     fn new_session(&mut self) {
         if let Some(chat) = self.chat_mut() {
-            chat.session = None;
+            chat.end_session();
             chat.saved = None;
             chat.asking.clear();
             chat.busy = false;
@@ -921,7 +958,8 @@ impl App {
 
     /// The accounts, with who each is signed in as, read afresh each time.
     fn open_accounts(&mut self) -> Task<Message> {
-        let accounts = accounts::list(&self.config, &self.home);
+        let mut accounts = accounts::list(&self.config, &self.home);
+        accounts.retain(|a| self.allows(&a.name));
         let items = palette::accounts(&accounts, &self.account());
         self.show_palette("elige la cuenta del agente", items)
     }
@@ -1044,6 +1082,60 @@ impl App {
         }
     }
 
+    /// Whether the current tab may use account `name`.
+    fn allows(&self, name: &str) -> bool {
+        let allowed = self.tabs.get(self.current).and_then(|t| t.allowed.as_ref());
+        allowed.is_none_or(|names| names.iter().any(|n| n == name))
+    }
+
+    /// Why the current tab's agent has nobody to hand tasks to, if so.
+    fn no_team(&self) -> Option<&'static str> {
+        let tab = self.tabs.get(self.current)?;
+        if matches!(tab.target, Target::Ssh(_)) {
+            return Some("el equipo aún no trabaja por SSH: úsalo en una pestaña local");
+        }
+        let accounts = accounts::list(&self.config, &self.home);
+        let usable = accounts.iter().filter(|a| a.ready && self.allows(&a.name));
+        (usable.count() < 2)
+            .then_some("el equipo necesita al menos dos cuentas: ⌘U las añade, ⌘G las permite")
+    }
+
+    fn open_allowed(&mut self) -> Task<Message> {
+        let accounts = accounts::list(&self.config, &self.home);
+        let items = palette::allowed(&accounts, |name| self.allows(name));
+        self.show_palette("qué cuentas puede usar esta pestaña", items)
+    }
+
+    /// Lets the current tab use account `name`, or no longer. Its session
+    /// closes, so agents already up do not outlive the change; the next
+    /// message picks the conversation up again.
+    fn allow(&mut self, name: &str) {
+        if self.busy() {
+            self.notice("el agente está ocupado: cambia las cuentas cuando termine");
+            return;
+        }
+        let all: Vec<_> = self.config.profiles().into_iter().map(|p| p.name).collect();
+        let Some(tab) = self.tabs.get_mut(self.current) else {
+            return;
+        };
+        match accounts::toggled(tab.allowed.as_deref(), name, &all) {
+            Ok(allowed) => tab.allowed = allowed,
+            Err(why) => return self.notice(why),
+        }
+        let kept = tab.allowed.clone();
+        let chat = &mut tab.chat;
+        chat.end_session();
+        let out = chat
+            .saved
+            .take_if(|s| kept.is_some_and(|names| !names.contains(&s.profile)));
+        if let Some(out) = out {
+            self.notice(format!(
+                "{} ya no se usa en esta pestaña: el próximo mensaje empieza otra conversación",
+                out.profile
+            ));
+        }
+    }
+
     /// The account the current tab's conversation is on, or would start on.
     fn account(&self) -> String {
         let chat = self.chat();
@@ -1053,9 +1145,13 @@ impl App {
             let named = |p: &config::Profile| Some(&p.name) == self.account.as_ref();
             self.account
                 .clone()
-                .filter(|_| self.config.profiles().iter().any(named))
+                .filter(|name| self.allows(name) && self.config.profiles().iter().any(named))
         };
-        let first = || self.config.relay_order().into_iter().next();
+        let first = || {
+            let all = self.config.profiles().into_iter().map(|p| p.name);
+            let mut names = self.config.relay_order().into_iter().chain(all);
+            names.find(|name| self.allows(name))
+        };
         live.or_else(saved)
             .or_else(chosen)
             .or_else(first)
@@ -1076,6 +1172,12 @@ impl App {
             self.notice(format!("no hay ninguna cuenta «{name}»: ⌘U las muestra"));
             return;
         };
+        if !self.allows(&name) {
+            self.notice(format!(
+                "esta pestaña no puede usar «{name}»: ⌘G cambia sus cuentas"
+            ));
+            return;
+        }
         if !account.ready && !typed {
             self.sign_in(&name);
             return;
@@ -1247,6 +1349,11 @@ impl App {
         self.palette = None;
         match action {
             Action::Accounts => return self.open_accounts(),
+            Action::TabAccounts => return self.open_allowed(),
+            Action::Allow(name) => {
+                self.allow(&name);
+                return self.open_allowed();
+            }
             Action::AddAccount(agent) => self.add_account(agent),
             // A new tab starts with the agent.
             Action::NewTab => {
@@ -1341,7 +1448,7 @@ impl App {
     /// Closes tab `at`, and the window with the last one.
     fn close_tab(&mut self, at: usize) -> Task<Message> {
         if at < self.tabs.len() {
-            self.tabs.remove(at);
+            self.tabs.remove(at).chat.end_session();
             // The tab in front stays there when one before it goes.
             if at < self.current {
                 self.current -= 1;
@@ -1387,6 +1494,14 @@ impl App {
             self.history.push(&line);
             self.known.ran(line.trim_end());
         }
+        if self.mode == Mode::Agent
+            && line.trim_start().starts_with("/equipo")
+            && let Some(why) = self.no_team()
+        {
+            self.prompt = text_editor::Content::with_text(&line);
+            self.notice(why);
+            return Task::none();
+        }
         let attached = self.current_tab_mut().and_then(|t| t.attached.take());
         let submitted = match editor::submit(self.mode, &line) {
             // A block alone is a question too: the default one.
@@ -1401,11 +1516,11 @@ impl App {
             Submit::Prompt(text) => match attached {
                 Some(attached) => {
                     self.user(&format!("📎 {} · {text}", attached.label));
-                    Command::Prompt(attached.prompt(&text))
+                    Command::Prompt(attached.prompt(&editor::for_the_agent(&text)))
                 }
                 None => {
                     self.user(&text);
-                    Command::Prompt(text)
+                    Command::Prompt(editor::for_the_agent(&text))
                 }
             },
             Submit::Switch(profile) => {
@@ -1693,6 +1808,7 @@ impl App {
     /// The current tab's conversation, its session started on the tab's
     /// host, in the tab's folder, if there is none.
     fn session(&mut self) -> Option<&mut Chat> {
+        let first = Some(self.account()).filter(|name| !name.is_empty());
         let tab = self.tabs.get(self.current)?;
         if tab.chat.session.is_none() {
             let target = tab.target.clone();
@@ -1717,7 +1833,14 @@ impl App {
                 dirs: self.dirs(),
                 cwd: cwd.clone(),
                 remote,
-                first: self.account.clone(),
+                first,
+                allowed: tab.allowed.clone(),
+                helpers: accounts::list(&self.config, &self.home)
+                    .into_iter()
+                    .filter(|a| a.ready)
+                    .map(|a| a.name)
+                    .collect(),
+                team_program: beside_exe("orinoco-remote"),
                 saved: saved.map(|s| agent::Saved {
                     profile: s.profile,
                     session_id: s.id,
@@ -1784,6 +1907,18 @@ impl App {
                     );
                 }
             }
+            Note::Team(event) => {
+                match &event {
+                    TeamEvent::Asked { id, stop, .. } => {
+                        chat.helpers.insert(*id, stop.clone());
+                    }
+                    TeamEvent::Done { id, .. } => {
+                        chat.helpers.remove(id);
+                    }
+                    TeamEvent::Step { .. } => {}
+                }
+                chat.feed.team(event);
+            }
             Note::Permission(ask, reply) => chat.asking.push_back((ask, reply)),
             Note::Done(outcome) => {
                 chat.busy = false;
@@ -1792,7 +1927,7 @@ impl App {
                     self.show_agent = true;
                     // Failed before it came up: the thread is gone, start afresh next time.
                     if chat.session.as_ref().is_some_and(|s| s.profile.is_none()) {
-                        chat.session = None;
+                        chat.end_session();
                     }
                 }
             }
@@ -2102,7 +2237,9 @@ impl App {
                 })
                 .into()
             }
-            Segment::Entry(at) => container(card(&entries[at])).padding([6, 16]).into(),
+            Segment::Entry(at) => container(card(since + at, &entries[at]))
+                .padding([6, 16])
+                .into(),
         });
         // A lazy hints Shrink: a column of only block runs needs its width set.
         Some(column(items).width(Length::Fill).into())
@@ -2183,7 +2320,11 @@ impl App {
                 "comando para la pestaña actual",
             ),
             Mode::Agent if self.busy() => ("✦ agente", style::AGENT, "trabajando…"),
-            Mode::Agent => ("✦ agente", style::AGENT, "pide algo, o /cambiar <perfil>"),
+            Mode::Agent => (
+                "✦ agente",
+                style::AGENT,
+                "pide algo, /equipo <tarea> o /cambiar <perfil>",
+            ),
         };
         let chip = button(text(label).size(style::small()).color(color))
             .padding([3, 10])
@@ -2393,8 +2534,10 @@ fn menu_view(menu: &Menu) -> Element<'_, Message> {
         .into()
 }
 
-fn card(entry: &Entry) -> Element<'_, Message> {
+/// `at` is the entry's place in the feed.
+fn card(at: usize, entry: &Entry) -> Element<'_, Message> {
     match entry {
+        Entry::Helper(helper) => helper_card(at, helper),
         // What the user asked: the agent's colour marks it in the flow.
         Entry::User(t) => container(
             row![
@@ -2443,6 +2586,62 @@ fn card(entry: &Entry) -> Element<'_, Message> {
             .color(style::MUTED)
             .into(),
     }
+}
+
+/// Another agent working for this one: who, on what, and how it went.
+fn helper_card(at: usize, helper: &Helper) -> Element<'_, Message> {
+    let (color, status) = match &helper.state {
+        HelperState::Working(_) => (style::WARN, "trabajando"),
+        HelperState::Done(_) => (style::OK, "listo"),
+        HelperState::Failed(_) => (style::FAIL, "sin resultado"),
+    };
+    let small = |label, message| {
+        button(text(label).size(style::small()))
+            .padding([0, 6])
+            .style(style::ghost(style::MUTED))
+            .on_press(message)
+    };
+    let working = matches!(helper.state, HelperState::Working(_));
+    let first_line = helper.task.lines().next().unwrap_or_default();
+    let head = row![
+        text("◆").size(style::small()).color(style::AGENT),
+        text(&helper.to)
+            .size(style::small())
+            .font(style::mono_bold()),
+        text(attach::head(first_line, 90))
+            .size(style::small())
+            .color(style::MUTED)
+            .width(Length::Fill),
+        container(text(status).size(style::small()))
+            .padding([0, 6])
+            .style(style::chip(color)),
+        small(
+            if helper.open { "menos" } else { "ver" },
+            Message::HelperOpen(at)
+        ),
+    ]
+    .push(working.then(|| small("parar", Message::HelperStop(helper.id))))
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+    let line = |t: &str| text(t.to_owned()).size(style::small()).color(style::MUTED);
+    let mut body = column![head].spacing(6);
+    if helper.open {
+        body = body.push(line(&helper.task));
+    }
+    body = match &helper.state {
+        HelperState::Working(step) if step.is_empty() => body,
+        HelperState::Working(step) => body.push(line(step)),
+        HelperState::Failed(why) => body.push(line(why)),
+        HelperState::Done(reply) if helper.open => {
+            body.push(markdown::view(reply.items(), style::reply()).map(Message::Link))
+        }
+        HelperState::Done(_) => body,
+    };
+    container(body)
+        .padding([6, 12])
+        .width(Length::Fill)
+        .style(style::card(style::AGENT.scale_alpha(0.35)))
+        .into()
 }
 
 /// A finished command, Warp-style: where and how long it ran, its line,

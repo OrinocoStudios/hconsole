@@ -5,3 +5,4 @@
 pub mod driver;
 pub mod past;
 pub mod rpc;
+pub mod team;

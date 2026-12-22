@@ -5,7 +5,7 @@
 //! which serves the team itself (see `acp::team`).
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
@@ -45,11 +45,28 @@ fn carry(socket: &str) -> io::Result<()> {
     let mut app = UnixStream::connect(socket)?;
     let mut replies = app.try_clone()?;
     std::thread::spawn(move || {
-        let _ = io::copy(&mut io::stdin().lock(), &mut app);
+        let _ = pass(io::stdin().lock(), &mut app);
         // The agent is gone: nobody reads what may still come.
         std::process::exit(0);
     });
-    io::copy(&mut replies, &mut io::stdout().lock()).map(drop)
+    pass(&mut replies, io::stdout().lock())
+}
+
+/// Copies as it comes. Not `io::copy`: on Linux it splices, which locks the
+/// pipe while it waits for more, so the agent could not read what it holds.
+fn pass(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
+    let mut chunk = [0; 8192];
+    loop {
+        match from.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                to.write_all(&chunk[..n])?;
+                to.flush()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn told(outcome: io::Result<()>) -> ExitCode {

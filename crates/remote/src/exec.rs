@@ -224,7 +224,9 @@ fn wait(child: &mut Child, timeout: Duration) -> io::Result<(Option<i32>, bool)>
         }
         if Instant::now() >= deadline {
             let group = format!("-{}", child.id());
-            let _ = Command::new("kill").args(["-KILL", &group]).status();
+            let _ = Command::new("kill")
+                .args(["-s", "KILL", "--", &group])
+                .status();
             child.wait()?;
             return Ok((None, true));
         }

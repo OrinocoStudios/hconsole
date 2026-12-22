@@ -110,6 +110,16 @@ pub fn added(text: &str, profile: &Profile) -> Result<String, String> {
     Ok(text)
 }
 
+/// Writes the config file whole or not at all, for this user only; a link
+/// (dotfiles) stays one.
+pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let real = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    harness::home::write_private(&real, text)
+}
+
 /// The command that signs in to `profile`.
 pub fn login_command(profile: &Profile) -> String {
     let (var, login) = match profile.agent {
@@ -213,6 +223,30 @@ mod tests {
         assert_eq!(names(&added("", &third).unwrap()).len(), 4);
         assert!(added("profiles = []\n", &third).is_err());
         assert!(added("[ui\n", &third).is_err());
+    }
+
+    #[test]
+    fn a_linked_config_is_written_through_and_a_failed_write_keeps_it() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (
+            dir.path().join("dotfiles"),
+            dir.path().join("cfg/config.toml"),
+        );
+        write(&link, "nuevo").unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "nuevo");
+        fs::remove_file(&link).unwrap();
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("term.toml"), "viejo").unwrap();
+        symlink(real.join("term.toml"), &link).unwrap();
+        write(&link, "otro").unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(real.join("term.toml")).unwrap(), "otro");
+
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(write(&link, "a medias").is_err());
+        assert_eq!(fs::read_to_string(&link).unwrap(), "otro");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

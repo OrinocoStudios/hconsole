@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use acp::driver::{DriveError, Driver, Event, Launched, Launcher, Saved};
+use acp::driver::{Accounts, DriveError, Driver, Event, Launched, Launcher, Saved};
 use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Profile};
 use harness::launch::LaunchSpec;
@@ -159,6 +159,16 @@ fn start(profiles: &[(&str, Agent, Script)]) -> Result<Run, DriveError> {
 
 /// [`start`], picking up `saved` from an earlier run of the app.
 fn start_with(profiles: &[(&str, Agent, Script)], saved: Option<Saved>) -> Result<Run, DriveError> {
+    start_on(None, profiles, saved)
+}
+
+/// [`start_with`], on the account `first`. Those called `spare` are left
+/// out of the relay order; the driver is not told of one called `later`.
+fn start_on(
+    first: Option<&str>,
+    profiles: &[(&str, Agent, Script)],
+    saved: Option<Saved>,
+) -> Result<Run, DriveError> {
     let logs = Logs::default();
     let fakes = Fakes {
         scripts: profiles
@@ -171,12 +181,19 @@ fn start_with(profiles: &[(&str, Agent, Script)], saved: Option<Saved>) -> Resul
     let order = profiles
         .iter()
         .map(|(n, _, _)| n.to_string())
-        .filter(|n| !n.starts_with("spare"))
+        .filter(|n| n != "spare" && n != "later")
         .collect();
     let driver = Driver::start(
         fakes,
-        profiles.iter().map(|(n, a, _)| profile(n, *a)).collect(),
-        order,
+        Accounts {
+            profiles: profiles
+                .iter()
+                .filter(|(n, _, _)| *n != "later")
+                .map(|(n, a, _)| profile(n, *a))
+                .collect(),
+            order,
+            first: first.map(str::to_owned),
+        },
         PathBuf::from("/work"),
         tx,
         Arc::new(|method: &str, _: &Value| Err(RpcError::method_not_found(method))),
@@ -290,6 +307,31 @@ fn a_saved_session_on_a_profile_now_gone_starts_as_usual() {
     let run = start_with(&[("a", Agent::Claude, Script::default())], saved("x", "id")).unwrap();
     assert!(sent(&run, "a", "session/load").is_empty());
     assert_eq!(run.driver.session(), saved("a", "s-a").unwrap());
+    assert!(says_context_is_lost(&run));
+}
+
+#[test]
+fn a_saved_session_whose_profile_is_skipped_says_it_was_lost() {
+    let script = Script {
+        fail_auth: true,
+        ..Script::default()
+    };
+    let run = start_with(
+        &[
+            ("a", Agent::Claude, script),
+            ("b", Agent::Codex, Script::default()),
+        ],
+        saved("a", "id"),
+    )
+    .unwrap();
+    assert_eq!(run.driver.active(), "b");
+    assert!(says_context_is_lost(&run));
+}
+
+fn says_context_is_lost(run: &Run) -> bool {
+    events(run)
+        .iter()
+        .any(|e| matches!(e, Event::Notice(n) if n.contains("sesión anterior")))
 }
 
 #[test]
@@ -540,6 +582,37 @@ fn a_profile_outside_the_relay_order_is_only_used_when_asked_for() {
     ));
     run.driver.switch("spare").unwrap();
     assert_eq!(run.driver.active(), "spare");
+}
+
+#[test]
+fn the_account_to_start_on_does_not_join_the_relay_order() {
+    let accounts = [
+        ("spare", Agent::Grok, Script::default()),
+        ("a", Agent::Claude, quota_then(Turn::QuotaChunk)),
+    ];
+    let run = start_on(Some("spare"), &accounts, None).unwrap();
+    assert_eq!(run.driver.active(), "spare");
+
+    let mut run = start_on(Some("spare"), &accounts, saved("a", "id")).unwrap();
+    assert_eq!(run.driver.active(), "a", "the saved session leads");
+    assert!(matches!(
+        run.driver.prompt("hi"),
+        Err(DriveError::Exhausted)
+    ));
+}
+
+#[test]
+fn an_account_added_while_it_runs_can_be_switched_to() {
+    let mut run = start(&[
+        ("a", Agent::Claude, Script::default()),
+        ("later", Agent::Claude, Script::default()),
+    ])
+    .unwrap();
+    assert!(run.driver.switch("later").is_err());
+    run.driver.know(profile("later", Agent::Claude));
+    run.driver.switch("later").unwrap();
+    assert_eq!(run.driver.active(), "later");
+    assert_eq!(sent(&run, "later", "session/load")[0]["sessionId"], "s-a");
 }
 
 #[test]

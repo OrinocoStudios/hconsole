@@ -8,7 +8,9 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 
 pub use acp::driver::Saved;
-use acp::driver::{Driver, Event, Launched, PERMISSION_METHOD, Requests, permission_reply};
+use acp::driver::{
+    Accounts, Driver, Event, Launched, PERMISSION_METHOD, Requests, permission_reply,
+};
 use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Config, Profile};
 use harness::launch::{Dirs, Remote, Request, prepare};
@@ -17,8 +19,9 @@ use serde_json::Value;
 
 pub enum Command {
     Prompt(String),
-    /// Moves the session to the named profile: the user's `/cambiar`.
-    Switch(String),
+    /// Moves the session to this profile, which may be newer than the
+    /// session: the user's `/cambiar`.
+    Switch(Profile),
 }
 
 #[derive(Debug, Clone)]
@@ -76,11 +79,11 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
     let profiles = config.profiles();
     let mut order = config.relay_order();
     order.retain(|name| profiles.iter().any(|p| &p.name == name));
-    // The chosen account leads, whatever the relay order says.
-    if let Some(first) = first.filter(|name| profiles.iter().any(|p| &p.name == name)) {
-        order.retain(|name| *name != first);
-        order.insert(0, first);
-    }
+    let accounts = Accounts {
+        profiles,
+        order,
+        first,
+    };
     let skills = skills::discover(&skills::user_roots(&dirs.user_home));
     let preamble = config
         .harness
@@ -127,7 +130,7 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         Ok(permission_reply(choice.recv().ok().flatten().as_deref()))
     });
 
-    let mut driver = match Driver::start(launcher, profiles, order, cwd, events, requests, saved) {
+    let mut driver = match Driver::start(launcher, accounts, cwd, events, requests, saved) {
         Ok(driver) => driver,
         Err(e) => return notify(Note::Done(Err(e.to_string()))),
     };
@@ -135,7 +138,11 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
     for command in inbox {
         let outcome = match command {
             Command::Prompt(text) => driver.prompt(&text).map(drop),
-            Command::Switch(to) => driver.switch(&to),
+            Command::Switch(to) => {
+                let name = to.name.clone();
+                driver.know(to);
+                driver.switch(&name)
+            }
         };
         notify(Note::Session(driver.session()));
         notify(Note::Done(outcome.map_err(|e| e.to_string())));

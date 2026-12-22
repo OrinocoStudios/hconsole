@@ -192,6 +192,8 @@ struct App {
     user_zdotdir: Option<String>,
     config: Config,
     tabs: Vec<Tab>,
+    /// Saved tabs whose shell would not start: kept for the next run.
+    unopened: Vec<SavedTab>,
     current: usize,
     /// The terminal area's size, as the view last reported it.
     term_size: Option<iced::Size>,
@@ -313,6 +315,7 @@ impl App {
             home,
             config,
             tabs: Vec::new(),
+            unopened: Vec::new(),
             current: 0,
             term_size: None,
             next_id: 0,
@@ -352,8 +355,10 @@ impl App {
     fn restore(&mut self, saved: SavedTab) {
         let cwd = saved
             .cwd
+            .clone()
             .filter(|cwd| saved.target == Target::Local && Path::new(cwd).is_dir());
-        if !self.open_in(saved.target, cwd.as_deref()) {
+        if !self.open_in(saved.target.clone(), cwd.as_deref()) {
+            self.unopened.push(saved);
             return;
         }
         let tab = self.tabs.last_mut().expect("just opened");
@@ -386,7 +391,7 @@ impl App {
         });
         Workspace {
             current: self.current,
-            tabs: tabs.collect(),
+            tabs: tabs.chain(self.unopened.iter().cloned()).collect(),
             mode: self.mode,
             show_agent: self.show_agent,
             draft: self.prompt.text(),
@@ -726,8 +731,10 @@ impl App {
     }
 
     /// Uses account `name` from here on: this tab's conversation moves to
-    /// it, and new ones start on it. One nobody signed in to asks for that.
-    fn use_account(&mut self, name: String) {
+    /// it, and new ones start on it. One picked from a list that nobody
+    /// signed in to asks for that; one `typed` goes ahead, as its login may
+    /// be one the list cannot see, and the agent says when it has none.
+    fn use_account(&mut self, name: String, typed: bool) {
         if self.busy() {
             self.notice("el agente está ocupado: cambia cuando termine");
             return;
@@ -737,7 +744,7 @@ impl App {
             self.notice(format!("no hay ninguna cuenta «{name}»: ⌘U las muestra"));
             return;
         };
-        if !account.ready {
+        if !account.ready && !typed {
             self.sign_in(&name);
             return;
         }
@@ -745,7 +752,7 @@ impl App {
             .chat()
             .is_some_and(|c| c.session.is_some() || c.saved.is_some());
         if talking && self.account() != name {
-            self.switch(name.clone());
+            self.switch(&name);
         }
         self.account = Some(name);
     }
@@ -770,11 +777,7 @@ impl App {
         if let Some(dir) = &profile.home {
             harness::home::create_private_dir(dir).map_err(|e| e.to_string())?;
         }
-        let write = || {
-            std::fs::create_dir_all(path.parent().expect("a file in a folder"))?;
-            std::fs::write(&path, text)
-        };
-        write().map_err(|e| e.to_string())?;
+        accounts::write(&path, &text).map_err(|e| e.to_string())?;
         self.config = load_config(&path, &self.home)?;
         Ok(())
     }
@@ -832,7 +835,7 @@ impl App {
             Action::CloseTab => return self.close_tab(self.current),
             Action::Tab(at) if at < self.tabs.len() => self.select(at),
             Action::Ssh(host) => self.open(Target::Ssh(host)),
-            Action::Profile(profile) => self.use_account(profile),
+            Action::Profile(profile) => self.use_account(profile, false),
             Action::NewSession => self.new_session(),
             Action::ToggleAgent => self.show_agent = !self.show_agent,
             Action::ToggleMode => {
@@ -890,8 +893,12 @@ impl App {
         self.mode == Mode::Agent && self.busy()
     }
 
-    fn switch(&mut self, profile: String) {
-        self.user(&format!("/cambiar {profile}"));
+    fn switch(&mut self, name: &str) {
+        let profiles = self.config.profiles();
+        let Some(profile) = profiles.into_iter().find(|p| p.name == name) else {
+            return;
+        };
+        self.user(&format!("/cambiar {name}"));
         self.ask(Command::Switch(profile));
     }
 
@@ -925,7 +932,7 @@ impl App {
                 }
             },
             Submit::Switch(profile) => {
-                self.use_account(profile);
+                self.use_account(profile, true);
                 return Task::none();
             }
         };
@@ -1175,7 +1182,11 @@ impl App {
     fn view(&self) -> Element<'_, Message> {
         let term: Element<'_, Message> = match self.tabs.get(self.current) {
             Some(tab) => iced_term::TerminalView::show(&tab.term).map(Message::Terminal),
-            None => text("no tabs").into(),
+            None => text(format!(
+                "no pude abrir ninguna terminal con {}: revisa $SHELL. Tus pestañas siguen guardadas.",
+                self.shell
+            ))
+            .into(),
         };
         let mut body = column![];
         let current = self.tabs.get(self.current);

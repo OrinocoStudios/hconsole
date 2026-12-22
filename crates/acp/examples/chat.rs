@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::thread;
 
-use acp::driver::{Driver, Event, Launched};
+use acp::driver::{Accounts, Driver, Event, Launched};
 use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Profile};
 use harness::launch::{Dirs, Remote, Request, prepare};
@@ -99,8 +99,12 @@ fn main() {
         "reject"
     };
     let answer = Arc::new(move |method: &str, params: &Value| pick(method, params, kind));
-    let order = profiles.iter().map(|p| p.name.clone()).collect();
-    let mut driver = Driver::start(launcher, profiles, order, cwd, tx, answer, None)
+    let accounts = Accounts {
+        order: profiles.iter().map(|p| p.name.clone()).collect(),
+        profiles,
+        first: None,
+    };
+    let mut driver = Driver::start(launcher, accounts, cwd, tx, answer, None)
         .unwrap_or_else(|e| panic!("start: {e}"));
     for step in steps {
         println!("\n>>> [{}] {step}", driver.active());

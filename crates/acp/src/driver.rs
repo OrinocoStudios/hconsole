@@ -61,6 +61,16 @@ pub struct Saved {
     pub session_id: String,
 }
 
+/// The accounts a session can be on.
+pub struct Accounts {
+    pub profiles: Vec<Profile>,
+    /// The names of those it may be handed to unasked, in turn.
+    pub order: Vec<String>,
+    /// The one to start on when no saved session says otherwise, whether
+    /// or not it is in `order`.
+    pub first: Option<String>,
+}
+
 /// A running agent and how it wants its session set up.
 pub struct Launched {
     pub connection: Connection,
@@ -102,38 +112,42 @@ struct Live {
 }
 
 impl<L: Launcher> Driver<L> {
-    /// Starts a session on the first profile in `order` that comes up; the
-    /// rest of `profiles` are only used when asked for. With `saved`, its profile is tried first and loads that
-    /// session; when it cannot, a new one starts there and the user is told.
+    /// Starts a session on the first account that comes up: `saved`'s,
+    /// which loads that session, then `accounts.first`, then the relay
+    /// order. When `saved` is not resumed the user is told.
     pub fn start(
         launcher: L,
-        profiles: Vec<Profile>,
-        order: Vec<String>,
+        accounts: Accounts,
         cwd: PathBuf,
         events: Sender<Event>,
         requests: Requests,
         saved: Option<Saved>,
     ) -> Result<Self, DriveError> {
+        let Accounts {
+            profiles,
+            order,
+            first,
+        } = accounts;
+        let resuming = saved.is_some();
         let recorder = Arc::new(Recorder {
             transcript: Mutex::default(),
             stopped: Mutex::default(),
             noted: Mutex::default(),
             first_chunk: AtomicBool::new(true),
             muted: AtomicBool::new(false),
-            rebuilding: AtomicBool::new(saved.is_some()),
+            rebuilding: AtomicBool::new(resuming),
             events,
             requests,
         });
         let named = |name: &str| profiles.iter().find(|p| p.name == name);
         let saved = saved.filter(|s| named(&s.profile).is_some());
-        // The saved profile first, then the relay order.
-        let first = saved.as_ref().map(|s| s.profile.as_str());
-        let rest = order.iter().map(String::as_str);
-        let tries: Vec<Profile> = first
-            .into_iter()
-            .chain(rest.filter(|name| Some(*name) != first))
-            .filter_map(|name| named(name).cloned())
-            .collect();
+        let mut tries: Vec<Profile> = Vec::new();
+        let leading = saved.as_ref().map(|s| &s.profile).into_iter().chain(&first);
+        for profile in leading.chain(&order).filter_map(|name| named(name)) {
+            if !tries.contains(profile) {
+                tries.push(profile.clone());
+            }
+        }
         let mut exhausted = HashSet::new();
         for profile in &tries {
             let previous = saved
@@ -143,7 +157,7 @@ impl<L: Launcher> Driver<L> {
             let opened = open(&launcher, &recorder, &cwd, profile, previous);
             if let Some((live, resumed)) = skip_on_error(opened, profile, &recorder, &mut exhausted)
             {
-                if previous.is_some() && !resumed {
+                if resuming && !resumed {
                     recorder.emit(Event::Notice(
                         "no pude retomar la sesión anterior: empieza una nueva".into(),
                     ));
@@ -162,6 +176,13 @@ impl<L: Launcher> Driver<L> {
             }
         }
         Err(DriveError::Exhausted)
+    }
+
+    /// Makes `profile` one [`Self::switch`] can move to: the user may have
+    /// added it since the session started.
+    pub fn know(&mut self, profile: Profile) {
+        self.profiles.retain(|p| p.name != profile.name);
+        self.profiles.push(profile);
     }
 
     /// Moves the session to `to` at the user's request.

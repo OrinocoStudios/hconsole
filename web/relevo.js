@@ -10,7 +10,7 @@ for (const boton of botones) {
     hidra.dataset.activo = boton.dataset.agente;
     for (const otro of botones) otro.setAttribute("aria-pressed", otro === boton);
     aviso.textContent =
-      nombre === "Claude" ? "Sigues con Claude" : `${nombre} toma el relevo con la conversación`;
+      nombre === "Claude" ? aviso.dataset.mismo : aviso.dataset.relevo.replace("{}", nombre);
     quien.textContent = nombre;
   });
 }

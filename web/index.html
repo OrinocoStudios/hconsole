@@ -1,16 +1,19 @@
 <!doctype html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HConsole: Claude, Codex y Grok en una terminal para Mac</title>
-<meta name="description" content="Una terminal para Mac con Claude, Codex y Grok dentro. Usa las cuentas que ya tienes y cambia de una a otra sin perder la conversación.">
+<title>HConsole: Claude, Codex and Grok in one Mac terminal</title>
+<meta name="description" content="A Mac terminal with Claude, Codex and Grok inside. Use the accounts you already have and move between them without losing the conversation.">
 <meta name="theme-color" content="#0b0d12">
 <link rel="canonical" href="https://hconsole.orinocostudios.org/">
+<link rel="alternate" hreflang="en" href="https://hconsole.orinocostudios.org/">
+<link rel="alternate" hreflang="es" href="https://hconsole.orinocostudios.org/es/">
+<link rel="alternate" hreflang="x-default" href="https://hconsole.orinocostudios.org/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://hconsole.orinocostudios.org/">
-<meta property="og:title" content="HConsole: varias cabezas, una conversación">
-<meta property="og:description" content="Una terminal para Mac con Claude, Codex y Grok dentro, con las cuentas que ya tienes.">
+<meta property="og:title" content="HConsole: many heads, one conversation">
+<meta property="og:description" content="A Mac terminal with Claude, Codex and Grok inside, on the accounts you already have.">
 <meta property="og:image" content="https://hconsole.orinocostudios.org/img/social.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/png" href="img/favicon.png">
@@ -19,42 +22,43 @@
 <body>
 <header class="barra ancho">
   <a class="marca" href="#inicio"><img src="img/favicon.png" alt="" width="30" height="30">HConsole</a>
-  <nav aria-label="Secciones">
-    <a href="#relevo">Cuentas</a>
-    <a href="#equipo">Equipo</a>
+  <nav aria-label="Sections">
+    <a href="#accounts">Accounts</a>
+    <a href="#team">Team</a>
     <a href="#terminal">Terminal</a>
     <a href="#ssh">SSH</a>
-    <a href="#instalar">Instalar</a>
+    <a class="fija" href="#install">Install</a>
+    <a class="fija" href="es/" hreflang="es" lang="es">Español</a>
   </nav>
 </header>
 
 <main id="inicio">
   <section class="portada ancho">
     <div>
-      <h1>Varias cabezas.<br><span>Una conversación.</span></h1>
-      <p class="entrada">HConsole es una terminal para Mac con Claude, Codex y Grok dentro. Usa las cuentas que ya tienes y, si una se queda sin cuota, sigue la siguiente donde lo dejaste.</p>
+      <h1>Many heads.<br><span>One conversation.</span></h1>
+      <p class="entrada">HConsole is a Mac terminal with Claude, Codex and Grok inside. It uses the accounts you already have and, when one runs out of quota, the next picks up where you left off.</p>
       <p class="acciones">
-        <a class="boton" href="descargas/HConsole-0.1.0-arm64.dmg" download>Descargar para Mac</a>
-        <a class="enlace" href="#instalar">Qué necesitas antes</a>
+        <a class="boton" href="descargas/HConsole-0.1.0-arm64.dmg" download>Download for Mac</a>
+        <a class="enlace" href="#install">What you need first</a>
       </p>
-      <p class="nota">Beta 0.1.0 · Apple Silicon · macOS 13.5 o posterior · 48 MB</p>
+      <p class="nota">Beta 0.1.0 · Apple silicon · macOS 13.5 or later · 48 MB</p>
     </div>
-    <img class="logo" src="img/hconsole.webp" width="1000" height="1000" alt="Logo de HConsole: una hidra dorada de siete cabezas que sale de una terminal">
+    <img class="logo" src="img/hconsole.webp" width="1000" height="1000" alt="HConsole logo: a golden seven-headed hydra rising out of a terminal">
   </section>
 
   <figure class="captura ancho">
-    <img src="img/app.webp" width="1400" height="860" alt="HConsole con un test que falla en rojo. Debajo, el agente explica la causa, corrige el fichero y vuelve a pasar el test.">
-    <figcaption>El test falla, preguntas por qué, y el agente lo arregla justo debajo. Captura real de la beta.</figcaption>
+    <img src="img/app.webp" width="1400" height="860" alt="HConsole with a failing test in red. Below it, the agent fixes the file, runs the test again and explains the cause.">
+    <figcaption>The test fails, you ask why, and the agent fixes it right below. Real screenshot of the beta.</figcaption>
   </figure>
 
-  <section id="relevo" class="relevo ancho">
+  <section id="accounts" class="relevo ancho">
     <div class="texto">
-      <h2>Cambia de agente sin empezar de cero</h2>
-      <p>Al pasar a otro proveedor, HConsole le entrega lo último que hablasteis, un resumen de lo anterior y los ficheros que se tocaron. Tú sigues escribiendo.</p>
-      <p>Si la cuenta se agota, el relevo es automático y te avisa. También puedes elegir tú con <kbd>⌘U</kbd>, y tener varias cuentas del mismo proveedor.</p>
+      <h2>Switch agents without starting over</h2>
+      <p>When you move to another provider, HConsole hands over your latest messages, a summary of what came before and the files that were touched. You just keep typing.</p>
+      <p>If an account runs out, the switch is automatic and you are told. You can also choose with <kbd>⌘U</kbd>, and have several accounts with the same provider.</p>
     </div>
     <div class="hidra" data-activo="claude">
-      <div class="cabezas" role="group" aria-label="Elige quién responde">
+      <div class="cabezas" role="group" aria-label="Choose who answers">
         <button type="button" data-agente="claude" aria-pressed="true">Claude</button>
         <button type="button" data-agente="codex" aria-pressed="false">Codex</button>
         <button type="button" data-agente="grok" aria-pressed="false">Grok</button>
@@ -65,112 +69,112 @@
         <path data-cuello="grok" d="M500 0 C500 80 300 50 300 130"/>
       </svg>
       <div class="charla" aria-live="polite">
-        <p class="tu">La palabra clave es «papaya». Recuérdala.</p>
-        <p class="agente"><b>Claude</b> Anotado.</p>
-        <p class="aviso" id="aviso">Sigues con Claude</p>
-        <p class="tu">¿Cuál era la palabra?</p>
+        <p class="tu">The secret word is “papaya”. Remember it.</p>
+        <p class="agente"><b>Claude</b> Got it.</p>
+        <p class="aviso" id="aviso" data-mismo="Still with Claude" data-relevo="{} takes over, conversation included">Still with Claude</p>
+        <p class="tu">What was the word?</p>
         <p class="agente"><b id="quien">Claude</b> Papaya.</p>
       </div>
-      <p class="nota">Ejemplo ilustrativo. Pulsa un nombre para pasarle la conversación.</p>
+      <p class="nota">Illustrative example. Press a name to hand it the conversation.</p>
     </div>
   </section>
 
-  <section id="equipo" class="ancho">
-    <h2>Pide una segunda opinión. Y una tercera</h2>
-    <p class="entrada">Escribe <kbd>/team</kbd> y la tarea. El agente con el que hablas la reparte entre los demás, que trabajan a la vez, y te da una sola conclusión.</p>
+  <section id="team" class="ancho">
+    <h2>Get a second opinion. And a third</h2>
+    <p class="entrada">Type <kbd>/team</kbd> and the task. The agent you are talking to shares it out among the others, they work at the same time, and you get a single conclusion.</p>
     <figure class="equipo">
-      <img src="img/equipo.webp" width="1169" height="360" loading="lazy" alt="Claude reparte la revisión de un fichero entre Codex y Grok. Los dos terminan y Claude resume los dos fallos que han encontrado, con el ejemplo que puso cada uno.">
-      <figcaption>Claude pregunta a Codex y a Grok, comprueba lo que dicen y responde. Captura real de la beta.</figcaption>
+      <img src="img/team.webp" width="1169" height="345" loading="lazy" alt="Claude asks Codex and Grok to review a file. Both finish, and Claude sums up the two bugs they found.">
+      <figcaption>Claude asks Codex and Grok, checks what they say and answers. Real screenshot of the beta.</figcaption>
     </figure>
     <dl>
-      <div><dt>Los ayudantes solo leen</dt><dd>Revisan, investigan y opinan. No cambian los ficheros de tu proyecto.</dd></div>
-      <div><dt>Los ves trabajar</dt><dd>Cada uno tiene su tarjeta. Puedes abrir su respuesta o pararlo sin cortar a los demás.</dd></div>
-      <div><dt>Tú decides quién participa</dt><dd>Limita cada pestaña a las cuentas que quieras, y un proyecto de trabajo no saldrá de ellas.</dd></div>
+      <div><dt>Helpers only read</dt><dd>They review, research and weigh in. They do not change your project files.</dd></div>
+      <div><dt>You see them work</dt><dd>Each one has its own card. Open its reply, or stop it without cutting off the rest.</dd></div>
+      <div><dt>You decide who takes part</dt><dd>Limit each tab to the accounts you choose, and a work project stays within them.</dd></div>
     </dl>
-    <p class="nota">Cada ayudante gasta la cuota de su cuenta. El equipo todavía no funciona en pestañas SSH.</p>
+    <p class="nota">Each helper uses its own account’s quota. The team does not work in SSH tabs yet.</p>
   </section>
 
   <section id="terminal" class="ancho">
-    <h2>Y sigue siendo tu terminal</h2>
-    <p class="entrada">Tu zsh, tu configuración y tu historial, con la salida ordenada.</p>
+    <h2>And it is still your terminal</h2>
+    <p class="entrada">Your zsh, your setup and your history, with tidy output.</p>
     <div class="piezas">
       <article class="grande">
-        <img src="img/completar.webp" width="760" height="256" loading="lazy" alt="Lista de comandos que aparece al escribir una barra, con los más usados primero">
-        <h3>Tus comandos, a una barra</h3>
-        <p>Escribe <kbd>/</kbd> y salen los que más usas. Mientras tecleas, el resto del comando aparece en gris; <kbd>⇥</kbd> completa ficheros, ramas de git, scripts y hosts.</p>
+        <img src="img/completion.webp" width="760" height="256" loading="lazy" alt="List of commands shown after typing a slash, most used first">
+        <h3>Your commands, one slash away</h3>
+        <p>Type <kbd>/</kbd> to see the ones you use most. As you type, the rest of the command appears in grey; <kbd>⇥</kbd> completes files, git branches, scripts and hosts.</p>
       </article>
       <article>
-        <img src="img/pestanas.webp" width="231" height="200" loading="lazy" alt="Barra lateral con un grupo llamado Tienda y dos pestañas dentro">
-        <h3>Pestañas con nombre y grupo</h3>
-        <p>Cada una tiene su propia conversación con el agente. Al reabrir la app, todo vuelve a su sitio.</p>
+        <img src="img/tabs.webp" width="231" height="200" loading="lazy" alt="Sidebar with a group called Shop and two tabs inside">
+        <h3>Tabs with names and groups</h3>
+        <p>Each has its own conversation with the agent. Reopen the app and everything is back in place.</p>
       </article>
       <article>
-        <h3>Cada comando, un bloque</h3>
-        <p>Ves la carpeta, la rama, el tiempo y si falló. Desde el bloque puedes copiar la salida, repetirlo o preguntarle al agente por él.</p>
+        <h3>Every command is a block</h3>
+        <p>See the folder, the branch, the time it took and whether it failed. From the block you can copy the output, rerun it or ask the agent about it.</p>
       </article>
       <article>
-        <h3>Sesiones pasadas</h3>
-        <p><kbd>⌘Y</kbd> busca entre tus conversaciones de todas las cuentas y las abre donde las dejaste.</p>
+        <h3>Past sessions</h3>
+        <p><kbd>⌘Y</kbd> searches your conversations across all accounts and opens them where you left off.</p>
       </article>
       <article>
-        <h3>Suelta un fichero</h3>
-        <p>En local se escribe su ruta. En una pestaña SSH, antes se sube al servidor con <code>scp</code>.</p>
+        <h3>Drop a file</h3>
+        <p>Locally, its path is typed for you. In an SSH tab, it is first uploaded to the server with <code>scp</code>.</p>
       </article>
     </div>
   </section>
 
   <section id="ssh" class="ssh ancho">
     <div class="texto">
-      <h2>El agente trabaja en el servidor. Tu cuenta se queda en el Mac</h2>
-      <p>En una pestaña SSH, el agente lee, edita y ejecuta en el host remoto a través de tu conexión. No hay que instalar nada allí ni iniciar sesión otra vez.</p>
-      <p class="nota">Funciona con Claude y Codex. Grok todavía no trabaja por SSH.</p>
+      <h2>The agent works on the server. Your account stays on the Mac</h2>
+      <p>In an SSH tab, the agent reads, edits and runs commands on the remote host through your connection. Nothing to install there, no signing in again.</p>
+      <p class="nota">Works with Claude and Codex. Grok does not work over SSH yet.</p>
     </div>
-    <div class="tramo" role="img" aria-label="En tu Mac están el agente y tus cuentas. Por SSH viajan solo los comandos y los ficheros. En el servidor está tu proyecto.">
-      <div><b>Tu Mac</b><span>agente</span><span>tus cuentas</span><span>tus skills</span></div>
-      <p>ssh<small>comandos y ficheros</small></p>
-      <div><b>Servidor</b><span>tu proyecto</span></div>
+    <div class="tramo" role="img" aria-label="The agent and your accounts are on your Mac. Only commands and files travel over SSH. Your project is on the server.">
+      <div><b>Your Mac</b><span>agent</span><span>your accounts</span><span>your skills</span></div>
+      <p>ssh<small>commands and files</small></p>
+      <div><b>Server</b><span>your project</span></div>
     </div>
   </section>
 
   <section class="ancho datos">
-    <h2>Qué pasa con tus datos</h2>
+    <h2>What happens to your data</h2>
     <dl>
-      <div><dt>HConsole no tiene servidor</dt><dd>Quien habla con cada proveedor es su programa oficial, con la sesión que ya iniciaste.</dd></div>
-      <div><dt>Las cuentas se quedan donde están</dt><dd>HConsole no copia tus credenciales ni las envía a los servidores a los que te conectas.</dd></div>
-      <div><dt>El historial se guarda en tu Mac</dt><dd>Comandos, salidas y conversaciones van a <code>~/.local/state/orinoco-term</code>. Solo los lee tu usuario, pero no están cifrados.</dd></div>
+      <div><dt>HConsole has no server</dt><dd>Each provider’s official program does the talking, with the session you already signed in to.</dd></div>
+      <div><dt>Accounts stay where they are</dt><dd>HConsole does not copy your credentials or send them to the servers you connect to.</dd></div>
+      <div><dt>History is kept on your Mac</dt><dd>Commands, output and conversations go to <code>~/.local/state/orinoco-term</code>. Only your user can read them, but they are not encrypted.</dd></div>
     </dl>
   </section>
 
-  <section id="instalar" class="ancho instalar">
+  <section id="install" class="ancho instalar">
     <div>
-      <h2>Instalar la beta</h2>
+      <h2>Install the beta</h2>
       <ol>
-        <li><h3>Ten al menos un agente listo</h3><p>Instala <code>claude</code>, <code>codex</code> o <code>grok</code> e inicia sesión con tu cuenta. Con uno basta, en una versión reciente.</p></li>
-        <li><h3>Arrastra HConsole a Aplicaciones</h3><p>Abre el <code>.dmg</code> descargado y suelta el icono en la carpeta.</p></li>
-        <li><h3>Autoriza la primera apertura</h3><p>La beta aún no está verificada por Apple, así que macOS la frenará. Ve a <b>Ajustes del Sistema → Privacidad y seguridad</b> y pulsa <b>Abrir igualmente</b>.</p></li>
-        <li><h3>Escribe</h3><p>Empiezas hablando con el agente. <kbd>⌘I</kbd> cambia a la terminal.</p></li>
+        <li><h3>Have at least one agent ready</h3><p>Install <code>claude</code>, <code>codex</code> or <code>grok</code> and sign in with your account. One is enough, in a recent version.</p></li>
+        <li><h3>Drag HConsole to Applications</h3><p>Open the downloaded <code>.dmg</code> and drop the icon on the folder.</p></li>
+        <li><h3>Allow the first launch</h3><p>Apple has not verified the beta yet, so macOS will stop it. Go to <b>System Settings → Privacy &amp; Security</b> and click <b>Open Anyway</b>.</p></li>
+        <li><h3>Type</h3><p>You start out talking to the agent. <kbd>⌘I</kbd> switches to the terminal.</p></li>
       </ol>
-      <p class="acciones"><a class="boton" href="descargas/HConsole-0.1.0-arm64.dmg" download>Descargar HConsole 0.1.0</a></p>
-      <p class="nota">Windows y Linux llegarán más adelante. Los Mac con Intel no están soportados.</p>
+      <p class="acciones"><a class="boton" href="descargas/HConsole-0.1.0-arm64.dmg" download>Download HConsole 0.1.0</a></p>
+      <p class="nota">Windows and Linux will come later. Intel Macs are not supported.</p>
     </div>
     <table>
-      <caption>Atajos para empezar</caption>
+      <caption>Shortcuts to get started</caption>
       <tbody>
-        <tr><th scope="row"><kbd>⌘I</kbd></th><td>agente o terminal</td></tr>
-        <tr><th scope="row"><kbd>⌘U</kbd></th><td>elegir o añadir cuenta</td></tr>
-        <tr><th scope="row"><kbd>⌘Y</kbd></th><td>sesiones pasadas</td></tr>
-        <tr><th scope="row"><kbd>⌘P</kbd></th><td>todas las acciones</td></tr>
-        <tr><th scope="row"><kbd>⌘T</kbd></th><td>pestaña nueva</td></tr>
-        <tr><th scope="row"><kbd>⌘G</kbd></th><td>nombre y grupo</td></tr>
-        <tr><th scope="row"><kbd>⌘K</kbd></th><td>limpiar la pestaña</td></tr>
+        <tr><th scope="row"><kbd>⌘I</kbd></th><td>agent or terminal</td></tr>
+        <tr><th scope="row"><kbd>⌘U</kbd></th><td>choose or add an account</td></tr>
+        <tr><th scope="row"><kbd>⌘Y</kbd></th><td>past sessions</td></tr>
+        <tr><th scope="row"><kbd>⌘P</kbd></th><td>all actions</td></tr>
+        <tr><th scope="row"><kbd>⌘T</kbd></th><td>new tab</td></tr>
+        <tr><th scope="row"><kbd>⌘G</kbd></th><td>name and group</td></tr>
+        <tr><th scope="row"><kbd>⌘K</kbd></th><td>clear the tab</td></tr>
       </tbody>
     </table>
   </section>
 </main>
 
 <footer class="ancho">
-  <p>HConsole 0.1.0 beta, de Orinoco Studios.</p>
-  <p>Claude, Codex y Grok son marcas de Anthropic, OpenAI y xAI. HConsole no está afiliada a ninguna.</p>
+  <p>HConsole 0.1.0 beta, by Orinoco Studios.</p>
+  <p>Claude, Codex and Grok are trademarks of Anthropic, OpenAI and xAI. HConsole is not affiliated with any of them.</p>
 </footer>
 <script src="relevo.js" defer></script>
 </body>

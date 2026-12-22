@@ -186,7 +186,7 @@ fn parse(body: &[u8], token: &[u8]) -> Option<Mark> {
 }
 
 /// A run of text that shares one style.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Run {
     pub text: String,
     pub fg: Color,
@@ -194,7 +194,7 @@ pub struct Run {
 }
 
 /// One finished command and what it printed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     pub command: String,
     pub exit: Option<i32>,

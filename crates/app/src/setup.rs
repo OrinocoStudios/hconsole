@@ -24,7 +24,7 @@ pub fn host_session_vars(names: impl IntoIterator<Item = String>) -> Vec<String>
 }
 
 /// Where a tab's shell runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Target {
     Local,
     Ssh(String),

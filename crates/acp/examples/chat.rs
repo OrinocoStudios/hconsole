@@ -99,8 +99,8 @@ fn main() {
         "reject"
     };
     let answer = Arc::new(move |method: &str, params: &Value| pick(method, params, kind));
-    let mut driver =
-        Driver::start(launcher, profiles, cwd, tx, answer).unwrap_or_else(|e| panic!("start: {e}"));
+    let mut driver = Driver::start(launcher, profiles, cwd, tx, answer, None)
+        .unwrap_or_else(|e| panic!("start: {e}"));
     for step in steps {
         println!("\n>>> [{}] {step}", driver.active());
         let outcome = match step.strip_prefix("/switch ") {

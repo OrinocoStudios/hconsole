@@ -2,7 +2,7 @@
 //! current terminal or to the agent, depending on its mode, and the
 //! commands typed before.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Mode {
     #[default]
     Shell,
@@ -74,7 +74,21 @@ pub struct History {
     draft: String,
 }
 
+impl From<Vec<String>> for History {
+    fn from(entries: Vec<String>) -> Self {
+        Self {
+            entries,
+            ..Self::default()
+        }
+    }
+}
+
 impl History {
+    /// The commands kept, oldest first.
+    pub fn entries(&self) -> &[String] {
+        &self.entries
+    }
+
     /// Entries kept; older ones are dropped.
     pub const LIMIT: usize = 500;
 

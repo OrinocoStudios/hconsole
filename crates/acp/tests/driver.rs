@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use acp::driver::{DriveError, Driver, Event, Launched, Launcher};
+use acp::driver::{DriveError, Driver, Event, Launched, Launcher, Saved};
 use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Profile};
 use harness::launch::LaunchSpec;
@@ -154,6 +154,11 @@ struct Run {
 }
 
 fn start(profiles: &[(&str, Agent, Script)]) -> Result<Run, DriveError> {
+    start_with(profiles, None)
+}
+
+/// [`start`], picking up `saved` from an earlier run of the app.
+fn start_with(profiles: &[(&str, Agent, Script)], saved: Option<Saved>) -> Result<Run, DriveError> {
     let logs = Logs::default();
     let fakes = Fakes {
         scripts: profiles
@@ -169,6 +174,7 @@ fn start(profiles: &[(&str, Agent, Script)]) -> Result<Run, DriveError> {
         PathBuf::from("/work"),
         tx,
         Arc::new(|method: &str, _: &Value| Err(RpcError::method_not_found(method))),
+        saved,
     )?;
     Ok(Run {
         driver,
@@ -206,6 +212,78 @@ fn sent(run: &Run, name: &str, method: &str) -> Vec<Value> {
 
 fn events(run: &Run) -> Vec<Event> {
     run.events.try_iter().collect()
+}
+
+fn saved(profile: &str, id: &str) -> Option<Saved> {
+    Some(Saved {
+        profile: profile.into(),
+        session_id: id.into(),
+    })
+}
+
+#[test]
+fn the_driver_says_which_session_it_is_on() {
+    let run = start(&[("a", Agent::Claude, Script::default())]).unwrap();
+    assert_eq!(run.driver.session(), saved("a", "s-a").unwrap());
+}
+
+#[test]
+fn a_saved_session_is_picked_up_on_its_profile() {
+    let mut run = start_with(
+        &[
+            ("a", Agent::Claude, Script::default()),
+            ("b", Agent::Claude, Script::default()),
+        ],
+        saved("b", "old-id"),
+    )
+    .unwrap();
+    assert_eq!(sent(&run, "b", "session/load")[0]["sessionId"], "old-id");
+    assert!(sent(&run, "a", "initialize").is_empty(), "a is not started");
+    assert_eq!(run.driver.session(), saved("b", "old-id").unwrap());
+    run.driver.prompt("go on").unwrap();
+    assert_eq!(prompts(&run, "b"), ["go on"]);
+    assert!(
+        !events(&run).contains(&Event::Update(chunk("replayed history"))),
+        "the user saw that history before closing"
+    );
+}
+
+#[test]
+fn a_relay_after_a_restart_carries_what_was_said_before_it() {
+    let mut run = start_with(
+        &[
+            ("a", Agent::Claude, quota_then(Turn::QuotaChunk)),
+            ("b", Agent::Codex, Script::default()),
+        ],
+        saved("a", "old-id"),
+    )
+    .unwrap();
+    run.driver.prompt("go on").unwrap();
+    let handoff = &prompts(&run, "b")[0];
+    assert!(handoff.contains("replayed history"), "{handoff}");
+}
+
+#[test]
+fn a_saved_session_that_will_not_load_starts_afresh_and_says_so() {
+    let script = Script {
+        fail_load: true,
+        ..Script::default()
+    };
+    let run = start_with(&[("a", Agent::Claude, script)], saved("a", "gone")).unwrap();
+    assert_eq!(run.driver.session(), saved("a", "s-a").unwrap());
+    let said = events(&run);
+    assert!(
+        said.iter()
+            .any(|e| matches!(e, Event::Notice(n) if n.contains("sesión anterior"))),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_saved_session_on_a_profile_now_gone_starts_as_usual() {
+    let run = start_with(&[("a", Agent::Claude, Script::default())], saved("x", "id")).unwrap();
+    assert!(sent(&run, "a", "session/load").is_empty());
+    assert_eq!(run.driver.session(), saved("a", "s-a").unwrap());
 }
 
 #[test]

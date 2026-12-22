@@ -54,6 +54,13 @@ pub fn permission_reply(chosen: Option<&str>) -> Value {
     }
 }
 
+/// The session a driver is on, kept so a later run can pick it up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    pub profile: String,
+    pub session_id: String,
+}
+
 /// A running agent and how it wants its session set up.
 pub struct Launched {
     pub connection: Connection,
@@ -97,13 +104,15 @@ struct Live {
 
 impl<L: Launcher> Driver<L> {
     /// Starts a session on the first of `profiles`, given in relay order,
-    /// that comes up.
+    /// that comes up. With `saved`, its profile is tried first and loads that
+    /// session; when it cannot, a new one starts there and the user is told.
     pub fn start(
         launcher: L,
         profiles: Vec<Profile>,
         cwd: PathBuf,
         events: Sender<Event>,
         requests: Requests,
+        saved: Option<Saved>,
     ) -> Result<Self, DriveError> {
         let recorder = Arc::new(Recorder {
             transcript: Mutex::default(),
@@ -111,14 +120,33 @@ impl<L: Launcher> Driver<L> {
             noted: Mutex::default(),
             first_chunk: AtomicBool::new(true),
             muted: AtomicBool::new(false),
+            rebuilding: AtomicBool::new(saved.is_some()),
             events,
             requests,
         });
+        let order: Vec<String> = profiles.iter().map(|p| p.name.clone()).collect();
+        let saved = saved.filter(|s| order.contains(&s.profile));
+        // The saved profile first, then the rest in relay order.
+        let first = saved.as_ref().map(|s| s.profile.as_str());
+        let tries = profiles
+            .iter()
+            .filter(|p| Some(p.name.as_str()) == first)
+            .chain(profiles.iter().filter(|p| Some(p.name.as_str()) != first));
         let mut exhausted = HashSet::new();
-        for profile in &profiles {
-            let opened = open(&launcher, &recorder, &cwd, profile, None);
-            if let Some((live, _)) = skip_on_error(opened, profile, &recorder, &mut exhausted) {
-                let order = profiles.iter().map(|p| p.name.clone()).collect();
+        for profile in tries {
+            let previous = saved
+                .as_ref()
+                .filter(|s| s.profile == profile.name)
+                .map(|s| (profile.agent, s.session_id.as_str()));
+            let opened = open(&launcher, &recorder, &cwd, profile, previous);
+            if let Some((live, resumed)) = skip_on_error(opened, profile, &recorder, &mut exhausted)
+            {
+                if previous.is_some() && !resumed {
+                    recorder.emit(Event::Notice(
+                        "no pude retomar la sesión anterior: empieza una nueva".into(),
+                    ));
+                }
+                recorder.rebuilding.store(false, Ordering::SeqCst);
                 return Ok(Self {
                     launcher,
                     profiles,
@@ -152,6 +180,14 @@ impl<L: Launcher> Driver<L> {
             self.handoff_from = Some((from, Why::Asked));
         }
         Ok(())
+    }
+
+    /// The session it is on now: relays and switches change it.
+    pub fn session(&self) -> Saved {
+        Saved {
+            profile: self.live.profile.name.clone(),
+            session_id: self.live.session_id.clone(),
+        }
     }
 
     /// The profile the session is on.
@@ -374,6 +410,8 @@ struct Recorder {
     /// a usage-limit or login message, as chunks split text anywhere.
     first_chunk: AtomicBool,
     muted: AtomicBool,
+    /// Starting from a saved session: its replay fills the transcript.
+    rebuilding: AtomicBool,
     events: Sender<Event>,
     requests: Requests,
 }
@@ -386,10 +424,15 @@ impl Recorder {
 
 impl Handler for Recorder {
     fn notification(&self, message: Value) {
+        let update = &message["params"]["update"];
         if self.muted.load(Ordering::SeqCst) {
+            // After a restart the replay is all there is of the conversation:
+            // a later relay hands it on.
+            if self.rebuilding.load(Ordering::SeqCst) {
+                self.record(update);
+            }
             return;
         }
-        let update = &message["params"]["update"];
         let chunk = update["sessionUpdate"] == "agent_message_chunk";
         let opening = chunk && self.first_chunk.swap(false, Ordering::SeqCst);
         if let Some(why) = (opening || !chunk)
@@ -399,8 +442,24 @@ impl Handler for Recorder {
             *self.stopped.lock().unwrap() = Some(why);
             return;
         }
+        self.record(update);
+        self.emit(Event::Update(message));
+    }
+
+    fn request(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        (self.requests)(method, params)
+    }
+}
+
+impl Recorder {
+    /// Keeps `update` in the transcript.
+    fn record(&self, update: &Value) {
         let mut transcript = self.transcript.lock().unwrap();
         match update["sessionUpdate"].as_str() {
+            // Only a replay has these: live prompts are recorded as sent.
+            Some("user_message_chunk") if self.rebuilding.load(Ordering::SeqCst) => {
+                transcript.user(update["content"]["text"].as_str().unwrap_or_default());
+            }
             Some("agent_message_chunk") => {
                 transcript.agent_chunk(update["content"]["text"].as_str().unwrap_or_default());
             }
@@ -413,12 +472,6 @@ impl Handler for Recorder {
             }
             _ => {}
         }
-        drop(transcript);
-        self.emit(Event::Update(message));
-    }
-
-    fn request(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
-        (self.requests)(method, params)
     }
 }
 

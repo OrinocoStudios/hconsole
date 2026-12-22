@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
+pub use acp::driver::Saved;
 use acp::driver::{Driver, Event, Launched, PERMISSION_METHOD, Requests, permission_reply};
 use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Config, Profile};
@@ -22,8 +23,9 @@ pub enum Command {
 
 #[derive(Debug, Clone)]
 pub enum Note {
-    /// The session is up, on this profile.
-    Started(String),
+    /// The session it is on: once up, and after every command, as relays
+    /// and switches move it.
+    Session(Saved),
     Event(Event),
     Permission(Ask, Reply),
     /// The last command finished.
@@ -48,6 +50,8 @@ pub struct Settings {
     pub cwd: PathBuf,
     /// The SSH host the session works on, if any.
     pub remote: Option<Remote>,
+    /// A session from an earlier run to pick up.
+    pub saved: Option<Saved>,
 }
 
 /// Starts the session on its own thread. Dropping the returned sender ends
@@ -64,6 +68,7 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         dirs,
         cwd,
         remote,
+        saved,
     } = settings;
     let profiles = config.ordered_profiles();
     let skills = skills::discover(&skills::user_roots(&dirs.user_home));
@@ -112,16 +117,17 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         Ok(permission_reply(choice.recv().ok().flatten().as_deref()))
     });
 
-    let mut driver = match Driver::start(launcher, profiles, cwd, events, requests) {
+    let mut driver = match Driver::start(launcher, profiles, cwd, events, requests, saved) {
         Ok(driver) => driver,
         Err(e) => return notify(Note::Done(Err(e.to_string()))),
     };
-    notify(Note::Started(driver.active().into()));
+    notify(Note::Session(driver.session()));
     for command in inbox {
         let outcome = match command {
             Command::Prompt(text) => driver.prompt(&text).map(drop),
             Command::Switch(to) => driver.switch(&to),
         };
+        notify(Note::Session(driver.session()));
         notify(Note::Done(outcome.map_err(|e| e.to_string())));
     }
 }

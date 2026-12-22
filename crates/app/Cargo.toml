@@ -13,6 +13,7 @@ path = "src/main.rs"
 acp = { path = "../acp" }
 config = { path = "../config" }
 harness = { path = "../harness" }
+serde.workspace = true
 serde_json.workspace = true
 iced = { version = "0.14", features = ["advanced", "markdown"] }
 iced_term = { path = "../term" }

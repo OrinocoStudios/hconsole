@@ -16,6 +16,7 @@ use app::flow::{self, Segment};
 use app::git;
 use app::guard::guard;
 use app::palette::{self, Item};
+use app::persist::{self, SavedSession, SavedTab, Workspace};
 use app::setup::{Target, font_found, host_session_vars, load_config, tab_command};
 use app::shell;
 use app::style;
@@ -33,6 +34,11 @@ const EDITOR: &str = "editor";
 const PALETTE: &str = "palette";
 /// Where the app keeps its own files, under the user's home.
 const STATE: &str = ".local/state/orinoco-term";
+/// An SSH tab opened with the app whose `ssh` ends this soon never connected.
+const RECONNECT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long after a change the window's state is written: a crash or ⌘Q
+/// loses this much at most.
+const SAVE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 /// A block card's buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockAction {
@@ -58,13 +64,14 @@ fn main() -> iced::Result {
     }
     // Opened from the Finder there is no TERM: less and vim would complain.
     iced_term::setup_env();
+    let (width, height) = persist::load(&workspace_file(&home()))
+        .and_then(|w| w.size)
+        .filter(|(w, h)| *w >= 480.0 && *h >= 320.0)
+        .unwrap_or((1400.0, 860.0));
     iced::application(App::new, App::update, App::view)
         .title("orinoco-term")
         .window(window::Settings {
-            size: Size {
-                width: 1400.0,
-                height: 860.0,
-            },
+            size: Size { width, height },
             // The tabs sit in the title bar, beside the traffic lights.
             #[cfg(target_os = "macos")]
             platform_specific: window::settings::PlatformSpecific {
@@ -72,11 +79,23 @@ fn main() -> iced::Result {
                 titlebar_transparent: true,
                 fullsize_content_view: true,
             },
+            // Closing saves the state first.
+            exit_on_close_request: false,
             ..window::Settings::default()
         })
         .subscription(App::subscription)
         .theme(|_: &App| style::theme())
         .run()
+}
+
+/// The user's home folder.
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+}
+
+/// Where the window's state is kept between runs.
+fn workspace_file(home: &Path) -> PathBuf {
+    home.join(STATE).join("workspace.json")
 }
 
 struct Tab {
@@ -107,6 +126,8 @@ struct Tab {
     since: usize,
     /// This tab's own agent conversation.
     chat: Chat,
+    /// When an SSH tab was opened again with the app.
+    reopened: Option<std::time::Instant>,
 }
 
 /// An agent conversation: each tab has its own.
@@ -114,6 +135,9 @@ struct Tab {
 struct Chat {
     feed: Feed,
     session: Option<Session>,
+    /// The session the conversation is on, or was when the app closed: the
+    /// next one started here picks it up.
+    saved: Option<SavedSession>,
     /// The number of `session`, which its notes carry.
     generation: u64,
     /// Permission requests waiting for the user, oldest first.
@@ -177,6 +201,10 @@ struct App {
     /// Whether the agent's cards are shown under the terminal.
     show_agent: bool,
     palette: Option<Palette>,
+    /// The window's size, once it said.
+    size: Option<(f32, f32)>,
+    /// A save is due.
+    saving: bool,
 }
 
 /// The open command palette: what is typed and what it can run.
@@ -193,6 +221,8 @@ struct Palette {
 struct Session {
     commands: Sender<Command>,
     target: Target,
+    /// The folder it started in.
+    cwd: PathBuf,
     /// The active profile, once the session is up.
     profile: Option<String>,
 }
@@ -226,13 +256,19 @@ enum Message {
     /// An arrow in the palette: down, or up.
     Step(bool),
     ClosePalette,
+    Resized(Size),
+    /// Write the window's state now.
+    Save,
+    /// The window was asked to close.
+    CloseWindow,
     /// A press on the title bar's empty part: the window follows the mouse.
     DragWindow,
 }
 
 impl App {
     fn new() -> (Self, Task<Message>) {
-        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let home = home();
+        let saved = persist::load(&workspace_file(&home)).unwrap_or_default();
         let mut feed = Feed::default();
         let config = load_config(&home.join(".config/orinoco-term/config.toml"), &home)
             .unwrap_or_else(|e| {
@@ -259,7 +295,7 @@ impl App {
             .map_err(|e| feed.notice(format!("bloques sin marcas de zsh: {e}")))
             .ok();
         let (notify, notes) = unbounded();
-        let show_agent = !feed.entries.is_empty();
+        let show_agent = saved.show_agent || !feed.entries.is_empty();
         let mut app = Self {
             shell: std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()),
             hooks,
@@ -271,23 +307,93 @@ impl App {
             term_size: None,
             next_id: 0,
             prompt: text_editor::Content::new(),
-            history: History::default(),
+            history: saved.history.into(),
             notify,
             generation: 0,
-            mode: Mode::default(),
+            mode: saved.mode,
             show_agent,
             palette: None,
+            size: saved.size,
+            saving: false,
         };
-        app.open(Target::Local);
-        // What went wrong at start shows in the first tab.
-        if let Some(tab) = app.tabs.first_mut() {
-            tab.chat.feed = feed;
+        app.set_prompt(&saved.draft);
+        for tab in saved.tabs {
+            app.restore(tab.checked());
+        }
+        if app.tabs.is_empty() {
+            app.open(Target::Local);
+        }
+        app.select(saved.current.min(app.tabs.len().saturating_sub(1)));
+        // What went wrong at start shows in the tab in front.
+        if let Some(chat) = app.chat_mut() {
+            chat.feed.entries.append(&mut feed.entries);
         }
         let notes = Task::run(notes, |(generation, note)| Message::Agent(generation, note));
         (app, Task::batch([notes, operation::focus(Id::new(EDITOR))]))
     }
 
     fn open(&mut self, target: Target) {
+        self.open_in(target, None);
+    }
+
+    /// Opens a tab as it was when the app closed. Its shell is a new one in
+    /// the same folder; its agent session starts at the next prompt.
+    fn restore(&mut self, saved: SavedTab) {
+        let cwd = saved
+            .cwd
+            .filter(|cwd| saved.target == Target::Local && Path::new(cwd).is_dir());
+        if !self.open_in(saved.target, cwd.as_deref()) {
+            return;
+        }
+        let tab = self.tabs.last_mut().expect("just opened");
+        tab.branch = cwd.as_deref().and_then(|cwd| git::branch(Path::new(cwd)));
+        tab.cwd = cwd;
+        tab.reopened = matches!(tab.target, Target::Ssh(_)).then(std::time::Instant::now);
+        tab.blocks = saved.blocks;
+        tab.finished = saved.finished;
+        tab.since = saved.since;
+        tab.chat.feed = persist::load_feed(saved.feed);
+        tab.chat.saved = saved.session;
+        if saved.busy {
+            tab.chat
+                .feed
+                .notice("la app se cerró mientras el agente trabajaba: pídele que siga");
+        }
+    }
+
+    /// The window as it is now, to be opened the same next time.
+    fn workspace(&self) -> Workspace {
+        let tabs = self.tabs.iter().map(|tab| SavedTab {
+            target: tab.target.clone(),
+            cwd: tab.cwd.clone(),
+            blocks: tab.blocks.clone(),
+            finished: tab.finished,
+            since: tab.since,
+            feed: persist::save_feed(&tab.chat.feed),
+            session: tab.chat.saved.clone(),
+            busy: tab.chat.busy,
+        });
+        Workspace {
+            current: self.current,
+            tabs: tabs.collect(),
+            mode: self.mode,
+            show_agent: self.show_agent,
+            draft: self.prompt.text(),
+            history: self.history.entries().to_vec(),
+            size: self.size,
+        }
+    }
+
+    /// Writes the state in a while, once for all the changes until then.
+    fn save_soon(&mut self) -> Task<Message> {
+        if std::mem::replace(&mut self.saving, true) {
+            return Task::none();
+        }
+        after(SAVE_DELAY, Message::Save)
+    }
+
+    /// Opens a tab, its shell in `cwd` or else at home. Says whether it could.
+    fn open_in(&mut self, target: Target, cwd: Option<&str>) -> bool {
         let (program, args) = tab_command(&target, &self.shell);
         let env = self
             .hooks
@@ -301,7 +407,7 @@ impl App {
                 env,
                 program,
                 args,
-                working_directory: Some(self.home.clone()),
+                working_directory: Some(cwd.map_or_else(|| self.home.clone(), PathBuf::from)),
             },
             font: iced_term::settings::FontSettings {
                 size: style::size(),
@@ -327,10 +433,15 @@ impl App {
                     attached: None,
                     since: 0,
                     chat: Chat::default(),
+                    reopened: None,
                 });
                 self.select(self.tabs.len() - 1);
+                true
             }
-            Err(e) => self.notice(format!("terminal: {e}")),
+            Err(e) => {
+                self.notice(format!("terminal: {e}"));
+                false
+            }
         }
     }
 
@@ -347,7 +458,41 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // Terminal output only matters once it is a block, which says so.
+        let changes = !matches!(
+            message,
+            Message::Terminal(_)
+                | Message::Save
+                | Message::CloseWindow
+                | Message::CheckSent(_)
+                | Message::Query(_)
+                | Message::Step(_)
+        );
+        let task = self.handle(message);
+        if changes {
+            return Task::batch([task, self.save_soon()]);
+        }
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Resized(size) => self.size = Some((size.width, size.height)),
+            Message::Save => {
+                self.saving = false;
+                let (path, workspace) = (workspace_file(&self.home), self.workspace());
+                std::thread::spawn(move || {
+                    if let Err(e) = persist::save(&path, &workspace) {
+                        eprintln!("estado no guardado: {e}");
+                    }
+                });
+            }
+            Message::CloseWindow => {
+                if let Err(e) = persist::save(&workspace_file(&self.home), &self.workspace()) {
+                    eprintln!("estado no guardado: {e}");
+                }
+                return iced::exit();
+            }
             Message::Terminal(iced_term::Event::BackendCall(id, cmd)) => {
                 let Some(at) = self.tabs.iter().position(|t| t.term.id == id) else {
                     return Task::none();
@@ -386,10 +531,26 @@ impl App {
                     tab.waiting = false;
                 }
                 if let iced_term::actions::Action::Shutdown = action {
-                    return self.close_tab(at);
+                    // A host that is unreachable when the app opens must not
+                    // take the tab's cards and conversation with it.
+                    if let Some(at) = tab.reopened.take()
+                        && at.elapsed() < RECONNECT
+                    {
+                        let host = tab.target.to_string();
+                        tab.chat.feed.notice(format!(
+                            "no pude reconectar con {host}: ⌘P y «{host}» abre otra pestaña"
+                        ));
+                        self.show_agent = true;
+                        return Task::none();
+                    }
+                    return Task::batch([self.close_tab(at), self.save_soon()]);
                 }
-                if at == self.current && marked {
-                    return self.focus_input();
+                if marked {
+                    let save = self.save_soon();
+                    if at == self.current {
+                        return Task::batch([save, self.focus_input()]);
+                    }
+                    return save;
                 }
             }
             Message::Edit(action) => self.prompt.perform(action),
@@ -483,6 +644,7 @@ impl App {
     fn new_session(&mut self) {
         if let Some(chat) = self.chat_mut() {
             chat.session = None;
+            chat.saved = None;
             chat.asking.clear();
             chat.busy = false;
             chat.feed.notice("nueva sesión");
@@ -578,7 +740,7 @@ impl App {
             self.tabs.remove(at);
         }
         if self.tabs.is_empty() {
-            return window::latest().and_then(window::close);
+            return Task::done(Message::CloseWindow);
         }
         self.select(self.current.min(self.tabs.len() - 1));
         Task::none()
@@ -790,9 +952,12 @@ impl App {
         let tab = self.tabs.get(self.current)?;
         if tab.chat.session.is_none() {
             let target = tab.target.clone();
-            // The agent starts where this tab's shell is.
-            let cwd = match (&target, &tab.cwd) {
-                (Target::Local, Some(cwd)) => PathBuf::from(cwd),
+            // The agent starts where its saved session did, or else where
+            // this tab's shell is.
+            let saved = tab.chat.saved.clone().filter(|s| s.cwd.is_dir());
+            let cwd = match (&saved, &target, &tab.cwd) {
+                (Some(saved), _, _) => saved.cwd.clone(),
+                (None, Target::Local, Some(cwd)) => PathBuf::from(cwd),
                 _ => self.home.clone(),
             };
             let remote = match &target {
@@ -810,8 +975,12 @@ impl App {
                     state: self.home.join(".local/state/orinoco-term"),
                     adapters: installed_adapters(),
                 },
-                cwd,
+                cwd: cwd.clone(),
                 remote,
+                saved: saved.map(|s| agent::Saved {
+                    profile: s.profile,
+                    session_id: s.id,
+                }),
             };
             self.generation += 1;
             let generation = self.generation;
@@ -824,6 +993,7 @@ impl App {
             chat.session = Some(Session {
                 commands,
                 target,
+                cwd,
                 profile: None,
             });
         }
@@ -839,7 +1009,16 @@ impl App {
             }
         };
         match note {
-            Note::Started(profile) => set_profile(chat, profile),
+            Note::Session(now) => {
+                if let Some(session) = &chat.session {
+                    chat.saved = Some(SavedSession {
+                        profile: now.profile.clone(),
+                        id: now.session_id,
+                        cwd: session.cwd.clone(),
+                    });
+                }
+                set_profile(chat, now.profile);
+            }
             Note::Event(event) => {
                 if let acp::driver::Event::Relay { to, .. } = &event {
                     set_profile(chat, to.clone());
@@ -1115,8 +1294,10 @@ impl App {
 
     /// Who the agent is and where it runs, with a way to start afresh.
     fn session_chip(&self) -> Element<'_, Message> {
-        let (who, color) = match self.chat().and_then(|c| c.session.as_ref()) {
-            Some(s) => (
+        let chat = self.chat();
+        let saved = chat.and_then(|c| c.saved.as_ref());
+        let (who, color) = match (chat.and_then(|c| c.session.as_ref()), saved) {
+            (Some(s), _) => (
                 format!(
                     "{} · {}",
                     s.profile.as_deref().unwrap_or("arrancando…"),
@@ -1124,7 +1305,11 @@ impl App {
                 ),
                 style::AGENT,
             ),
-            None => (
+            (None, Some(s)) => (
+                format!("{} · se retoma al escribir", s.profile),
+                style::MUTED,
+            ),
+            (None, None) => (
                 "sin sesión · empieza en la pestaña actual".into(),
                 style::MUTED,
             ),
@@ -1235,6 +1420,8 @@ impl App {
             .map(|t| t.term.subscription().map(Message::Terminal));
         let drops = iced::event::listen_with(|event, _, _| match event {
             iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::Dropped(path)),
+            iced::Event::Window(window::Event::Resized(size)) => Some(Message::Resized(size)),
+            iced::Event::Window(window::Event::CloseRequested) => Some(Message::CloseWindow),
             _ => None,
         });
         // Escape and the arrows only matter while the palette is open.

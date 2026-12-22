@@ -140,6 +140,7 @@ dependencies = [
  "iced",
  "iced_term",
  "open",
+ "serde",
  "serde_json",
  "tempfile",
 ]
@@ -1383,6 +1384,7 @@ dependencies = [
  "open",
  "percent-encoding",
  "polling",
+ "serde",
  "tokio",
 ]
 

@@ -619,6 +619,10 @@ impl App {
                 let Some(at) = self.tabs.iter().position(|t| t.term.id == id) else {
                     return Task::none();
                 };
+                // Typing in the terminal: the name in the sidebar is done.
+                if let iced_term::BackendCommand::Write(_) = &cmd {
+                    self.rename(true);
+                }
                 if let iced_term::BackendCommand::Resize(Some(size), _) = &cmd {
                     self.term_size = Some(*size);
                 }
@@ -1352,7 +1356,8 @@ impl App {
             return Task::none();
         }
         let line = std::mem::take(&mut self.prompt).text();
-        if self.mode == Mode::Shell {
+        // What a running program reads, a password perhaps, is no command.
+        if self.mode == Mode::Shell && !self.running() {
             self.history.push(&line);
             self.known.ran(line.trim_end());
         }
@@ -1467,11 +1472,17 @@ impl App {
         }
     }
 
-    /// In terminal mode with nothing selected, the cursor's line up to the
-    /// cursor, and whether the text ends there.
+    /// A program has the current tab, or zsh waits for the rest of a line.
+    fn running(&self) -> bool {
+        let tab = self.tabs.get(self.current);
+        tab.is_some_and(|t| t.phase == Phase::Running || t.waiting)
+    }
+
+    /// While a command is typed with nothing selected, the cursor's line up
+    /// to the cursor, and whether the text ends there.
     fn typed(&self) -> Option<(String, bool)> {
         let cursor = self.prompt.cursor();
-        if self.mode != Mode::Shell || cursor.selection.is_some() {
+        if self.mode != Mode::Shell || self.running() || cursor.selection.is_some() {
             return None;
         }
         let line = self.prompt.line(cursor.position.line)?;
@@ -1486,7 +1497,11 @@ impl App {
         if !ends || self.prompt.line_count() > 1 || self.menu().is_some() {
             return None;
         }
-        self.known.suggestion(&line)
+        // Past the editor's width its text wraps and the suggestion could not
+        // follow it: what does not show must not be taken either.
+        let width = self.size.map_or(1400.0, |(width, _)| width) - 420.0;
+        let fits = line.chars().count() as f32 * style::size() * 0.6 < width;
+        self.known.suggestion(&line).filter(|_| fits)
     }
 
     /// The completion list, if it is still for what is typed.
@@ -2260,10 +2275,7 @@ impl App {
         suggestion: Option<&'a str>,
     ) -> Element<'a, Message> {
         let line = self.typed().map(|(line, _)| line).unwrap_or_default();
-        // Past the editor's width its text wraps, and this would not follow.
-        let width = self.size.map_or(1400.0, |(width, _)| width) - 420.0;
-        let fits = line.chars().count() as f32 * style::size() * 0.6 < width;
-        let ghost = suggestion.filter(|_| fits).map(|rest| {
+        let ghost = suggestion.map(|rest| {
             // The typed text again, unseen, puts the rest where it goes.
             let words: iced::widget::text::Rich<'_, (), Message> = rich_text![
                 span(line).color(Color::TRANSPARENT),

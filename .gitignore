@@ -1,2 +1,4 @@
 /target
 /adapters/node_modules
+/dist
+/web/descargas

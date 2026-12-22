@@ -231,15 +231,24 @@ fn adapter(dirs: &Dirs, name: &str) -> String {
     }
 }
 
-/// The adapters `npm install --prefix adapters` put next to the running
-/// binary, or in the repo it was built from; `None` leaves them to PATH.
+/// The adapters inside HConsole.app, the ones `npm install --prefix adapters`
+/// put next to the running binary, or those of the repo it was built from;
+/// `None` leaves them to PATH.
 pub fn installed_adapters() -> Option<PathBuf> {
-    let bin = "adapters/node_modules/.bin";
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join(bin)));
-    let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).join(bin);
-    beside.into_iter().chain([repo]).find(|dir| dir.is_dir())
+    let repo = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    adapters_for(&std::env::current_exe().unwrap_or_default(), repo)
+}
+
+fn adapters_for(exe: &Path, repo: &Path) -> Option<PathBuf> {
+    const NPM: &str = "adapters/node_modules/.bin";
+    let beside = exe.parent()?;
+    let bundled = beside
+        .parent()
+        .map(|dir| dir.join("Resources/adapters/bin"));
+    bundled
+        .into_iter()
+        .chain([beside.join(NPM), repo.join(NPM)])
+        .find(|dir| dir.is_dir())
 }
 
 /// The profile's account dir: its `home` (resolved when the config was
@@ -373,6 +382,21 @@ mod tests {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn the_app_bundles_adapters_win_over_the_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let npm = repo.join("adapters/node_modules/.bin");
+        fs::create_dir_all(&npm).unwrap();
+        let exe = dir.path().join("H.app/Contents/MacOS/hconsole");
+        assert_eq!(adapters_for(&exe, &repo), Some(npm));
+        // The app's own folder need not exist for `..` to work.
+        let bundled = dir.path().join("H.app/Contents/Resources/adapters/bin");
+        fs::create_dir_all(&bundled).unwrap();
+        assert_eq!(adapters_for(&exe, &repo), Some(bundled));
+        assert_eq!(adapters_for(Path::new("/x/y"), Path::new("/no")), None);
     }
 
     #[test]

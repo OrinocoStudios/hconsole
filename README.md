@@ -93,3 +93,17 @@ Arrastra la ventana desde la barra de arriba.
 - Solo probado en macOS (Apple Silicon).
 
 Detalles de cada agente: `specs/acp-matrix.md`.
+
+## Instalable y web
+
+La app se distribuye como **HConsole** (beta 0.1.0). El binario, la config y el
+estado siguen llamándose `orinoco-term`.
+
+- `tools/package-mac.sh`: crea `dist/HConsole.app` y el `.dmg` para la
+  arquitectura de este Mac, y lo copia a `web/descargas/`. Lleva dentro Node y
+  los adaptadores ACP; `claude`, `codex` y `grok` los pone el usuario. Sin
+  `SIGN_IDENTITY` (certificado *Developer ID Application*) la firma es ad hoc y
+  macOS pide autorizar la primera apertura. Falta la notarización.
+- `tools/make-icon.sh`: regenera el icono y las imágenes desde `assets/logo.jpg`.
+- `web/`: la landing, HTML estático. Para verla en local:
+  `python3 -m http.server 4173 --directory web`

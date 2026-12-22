@@ -14,6 +14,7 @@ use app::complete::{self, Found, Known, Place};
 use app::drop;
 use app::editor::{self, History, Mode, Submit};
 use app::feed::{Entry, Feed, worked_remotely};
+use app::finder;
 use app::flow::{self, Segment};
 use app::git;
 use app::groups::{self, Group, GroupId};
@@ -59,6 +60,8 @@ enum BlockAction {
 
 /// How long a line sent at the prompt has to get its mark.
 const SENT_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long the user's shell may take to tell its `PATH`.
+const STARTUP: std::time::Duration = std::time::Duration::from_secs(5);
 /// The most blocks a tab keeps; older ones are dropped.
 const MAX_BLOCKS: usize = 200;
 
@@ -69,12 +72,15 @@ fn main() -> iced::Result {
     }
     // Opened from the Finder there is no TERM: less and vim would complain.
     iced_term::setup_env();
+    if finder::is_bare(std::env::var("PATH").ok().as_deref()) {
+        settle_in();
+    }
     let (width, height) = persist::load(&workspace_file(&home()))
         .and_then(|w| w.size)
         .filter(|(w, h)| *w >= 480.0 && *h >= 320.0)
         .unwrap_or((1400.0, 860.0));
     iced::application(App::new, App::update, App::view)
-        .title("orinoco-term")
+        .title("HConsole")
         .window(window::Settings {
             size: Size { width, height },
             // The tabs sit in the title bar, beside the traffic lights.
@@ -91,6 +97,26 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .theme(|_: &App| style::theme())
         .run()
+}
+
+/// Opened from the Finder: takes on what a terminal would have passed down.
+fn settle_in() {
+    let _ = std::env::set_current_dir(home());
+    if ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .all(|name| std::env::var_os(name).is_none())
+    {
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var("LANG", "en_US.UTF-8") };
+    }
+    if let Some(path) = finder::shell_path(&user_shell(), STARTUP) {
+        // SAFETY: the thread that read it touches no variables.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
+fn user_shell() -> String {
+    std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
 }
 
 /// The user's home folder.
@@ -390,7 +416,7 @@ impl App {
         let (notify, notes) = unbounded();
         let show_agent = saved.show_agent || !feed.entries.is_empty();
         let mut app = Self {
-            shell: std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()),
+            shell: user_shell(),
             hooks,
             user_zdotdir: std::env::var("ZDOTDIR").ok(),
             home,
@@ -2520,12 +2546,16 @@ fn welcome() -> Element<'static, Message> {
     };
     center(
         column![
-            text("orinoco-term")
+            text("HConsole")
                 .size(style::size() + 12.0)
                 .font(style::mono_bold()),
-            text("terminal con agente · claude · codex · grok")
-                .size(style::small())
-                .color(style::MUTED),
+            text(concat!(
+                "beta ",
+                env!("CARGO_PKG_VERSION"),
+                " · claude · codex · grok"
+            ))
+            .size(style::small())
+            .color(style::MUTED),
             space::vertical().height(16),
             // Left-aligned in its own column, so keys and words line up.
             column![

@@ -1,18 +1,25 @@
 # HConsole
 
-Terminal al estilo Warp, en Rust (iced), con un harness propio delante de los
+Web y descarga: <https://hconsole.orinocostudios.org>
+
+Terminal para Mac en Rust (iced), con un harness propio delante de los
 CLIs oficiales de Claude, Codex y Grok: cada uno corre con **su login local**,
 nunca se copian tokens. SSH con el agente en local y las herramientas en el
 host (`orinoco-remote`).
 
-## Instalar en un Mac
+## Instalar
+
+Descarga el `.dmg` desde la [web](https://hconsole.orinocostudios.org/#instalar)
+(beta 0.1.0, solo Apple Silicon). Solo necesita los CLIs con sesión iniciada.
+
+## Compilar desde el código
 
 Requisitos: Rust (`rustup`), Node 20+ (`npm`), zsh, y los CLIs con sesión
 iniciada en ese Mac: `claude`, `codex`, `grok` (los que vayas a usar).
 
 ```bash
-git clone git@github.com:OrinocoStudios/orinoco-term.git
-cd orinoco-term
+git clone git@github.com:OrinocoStudios/hconsole.git
+cd hconsole
 npm install --prefix adapters      # adaptadores ACP de Claude y Codex
 cargo build --release
 ./target/release/orinoco-term
@@ -107,3 +114,5 @@ estado siguen llamándose `orinoco-term`.
 - `tools/make-icon.sh`: regenera el icono y las imágenes desde `assets/logo.jpg`.
 - `web/`: la landing, HTML estático. Para verla en local:
   `python3 -m http.server 4173 --directory web`
+- `tools/deploy-web.sh`: publica `web/` en <https://hconsole.orinocostudios.org>
+  (proyecto `hconsole` de Dokploy, ficheros en `/opt/hconsole` del VPS).

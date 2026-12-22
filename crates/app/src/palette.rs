@@ -24,6 +24,7 @@ pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
             Action::ToggleAgent,
         ),
         item("Mostrar u ocultar la terminal".into(), Action::ShowTerminal),
+        item("Limpiar la pestaña".into(), Action::Clear),
     ];
     items.extend(hosts.iter().map(|h| ssh(h)));
     items.extend(
@@ -102,9 +103,34 @@ pub fn ssh_hosts(config: &str) -> Vec<String> {
     hosts
 }
 
+/// Rows the palette shows.
+pub const SHOWN: usize = 8;
+
+/// The row picked after an arrow press: it wraps around the rows shown.
+pub fn step(selected: usize, found: usize, down: bool) -> usize {
+    let rows = found.min(SHOWN);
+    match (rows, down) {
+        (0, _) => 0,
+        (_, true) => (selected + 1) % rows,
+        (_, false) => (selected + rows - 1) % rows,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrows_walk_the_rows_shown_and_wrap() {
+        assert_eq!(step(0, 3, true), 1);
+        assert_eq!(step(2, 3, true), 0);
+        assert_eq!(step(0, 3, false), 2);
+        // Only the rows on screen count.
+        assert_eq!(step(SHOWN - 1, 20, true), 0);
+        assert_eq!(step(0, 20, false), SHOWN - 1);
+        // Nothing found: nothing to pick.
+        assert_eq!(step(0, 0, true), 0);
+    }
 
     fn labels(items: &[Item]) -> Vec<&str> {
         items.iter().map(|i| i.label.as_str()).collect()

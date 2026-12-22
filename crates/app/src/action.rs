@@ -18,5 +18,7 @@ pub enum Action {
     /// Show the live terminal at the prompt, or hide it again: for a shell
     /// waiting on input no mark announced (`quote>`, a background job).
     ShowTerminal,
+    /// Empty the tab's flow, as `clear` does (⌘K).
+    Clear,
     Palette,
 }

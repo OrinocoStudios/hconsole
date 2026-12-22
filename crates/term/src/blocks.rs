@@ -207,6 +207,9 @@ pub struct Block {
     pub took: Option<Duration>,
     /// The git branch the command ran on: the app knows it, not the shell.
     pub branch: Option<String>,
+    /// The command erased the scrollback (`clear`, `reset`): the blocks
+    /// before it go, as the screen did.
+    pub cleared: bool,
 }
 
 impl Block {
@@ -347,7 +350,15 @@ struct Running {
     term: Term<VoidListener>,
     parser: Processor,
     newlines: usize,
+    /// Saw "erase saved lines" (CSI 3J).
+    cleared: bool,
+    /// The last bytes of the previous read: the sequence may span two.
+    tail: Vec<u8>,
 }
+
+/// CSI 3J: erase the saved lines. `clear` sends it; full-screen programs
+/// only erase the screen (CSI 2J).
+const ERASE_SCROLLBACK: &[u8] = b"\x1b[3J";
 
 impl Running {
     fn new(command: Option<String>, cwd: Option<String>, started: Instant) -> Self {
@@ -363,6 +374,8 @@ impl Running {
             term: Term::new(config, &size, VoidListener),
             parser: Processor::new(),
             newlines: 0,
+            cleared: false,
+            tail: Vec::new(),
         }
     }
 
@@ -372,6 +385,15 @@ impl Running {
 
     fn feed(&mut self, bytes: &[u8]) {
         self.newlines += bytes.iter().filter(|&&b| b == b'\n').count();
+        if !self.cleared {
+            self.tail.extend_from_slice(bytes);
+            self.cleared = self
+                .tail
+                .windows(ERASE_SCROLLBACK.len())
+                .any(|w| w == ERASE_SCROLLBACK);
+            let keep = self.tail.len().saturating_sub(ERASE_SCROLLBACK.len() - 1);
+            self.tail.drain(..keep);
+        }
         self.parser.advance(&mut self.term, bytes);
     }
 
@@ -395,8 +417,10 @@ impl Running {
             omitted: seen - lines.len(),
             lines,
             cwd: self.cwd,
-            took,
             branch: None,
+            // Our own prompt clears the screen too: only a command counts.
+            cleared: self.cleared && took.is_some(),
+            took,
         }
     }
 }
@@ -652,6 +676,21 @@ mod tests {
         // The next one starts in /proj/sub.
         let ls = recorder.feed(b"\x1b]133;C;ls\x07\x1b]133;D;0\x07\x1b]133;A\x07");
         assert_eq!(ls.finished[0].cwd.as_deref(), Some("/proj/sub"));
+    }
+
+    #[test]
+    fn a_command_that_wipes_the_scrollback_asks_for_a_clear() {
+        let mut recorder = Recorder::default();
+        // `clear` with xterm's terminfo: home, erase screen, erase saved lines.
+        let clear = recorder.feed(b"\x1b]133;C;clear\x07\x1b[H\x1b[2J\x1b[3J\x1b]133;D;0\x07");
+        assert!(clear.finished[0].cleared);
+        // The sequence split across reads still counts.
+        recorder.feed(b"\x1b]133;C;reset\x07\x1b[");
+        let split = recorder.feed(b"3J\x1b]133;D;0\x07");
+        assert!(split.finished[0].cleared);
+        // Erasing only the screen (a full-screen program) keeps the blocks.
+        let screen = recorder.feed(b"\x1b]133;C;top\x07\x1b[2J\x1b]133;D;0\x07");
+        assert!(!screen.finished[0].cleared);
     }
 
     #[test]

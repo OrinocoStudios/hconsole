@@ -102,9 +102,19 @@ struct Tab {
     shown: bool,
     /// A block of this tab attached to the next agent prompt.
     attached: Option<Attached>,
+    /// Feed entries before this one were cleared from this tab's flow.
+    since: usize,
 }
 
 impl Tab {
+    /// Empty the flow from here on, as `clear` does: the agent's earlier
+    /// entries hide too, and come back in no other tab.
+    fn clear(&mut self, entries: usize) {
+        self.blocks.clear();
+        self.attached = None;
+        self.since = entries;
+    }
+
     /// At the prompt the editor is the input and the live terminal hides.
     fn hides_terminal(&self) -> bool {
         self.at_prompt() && !self.shown
@@ -164,6 +174,8 @@ struct Palette {
     items: Vec<Item>,
     /// What `query` matches, searched when it changes rather than per frame.
     found: Vec<Item>,
+    /// The row ↩ runs, moved with the arrows.
+    selected: usize,
 }
 
 /// A running agent session and what it is pinned to.
@@ -195,7 +207,9 @@ enum Message {
     Link(markdown::Uri),
     Query(String),
     Run(Action),
-    RunFirst,
+    RunSelected,
+    /// An arrow in the palette: down, or up.
+    Step(bool),
     ClosePalette,
     /// A press on the title bar's empty part: the window follows the mouse.
     DragWindow,
@@ -296,6 +310,7 @@ impl App {
                     waiting: false,
                     shown: false,
                     attached: None,
+                    since: 0,
                 });
                 self.select(self.tabs.len() - 1);
             }
@@ -329,9 +344,15 @@ impl App {
                 let action = tab.term.handle(iced_term::Command::ProxyToBackend(cmd));
                 let state = tab.term.take_shell_state();
                 tab.finished += state.blocks.len() as u64;
+                // `clear` wipes what came before it, and itself.
+                let mut blocks = state.blocks;
+                if let Some(last) = blocks.iter().rposition(|b| b.cleared) {
+                    blocks.drain(..=last);
+                    tab.clear(after);
+                }
                 // A block ran on the branch the last prompt read.
                 let branch = &tab.branch;
-                tab.blocks.extend(state.blocks.into_iter().map(|mut block| {
+                tab.blocks.extend(blocks.into_iter().map(|mut block| {
                     block.branch.clone_from(branch);
                     (after, block)
                 }));
@@ -400,11 +421,20 @@ impl App {
                 if let Some(palette) = &mut self.palette {
                     palette.found = palette::search(&palette.items, &query);
                     palette.query = query;
+                    palette.selected = 0;
                 }
             }
-            Message::RunFirst => {
-                let first = self.palette.as_mut().and_then(|p| p.found.drain(..).next());
-                if let Some(item) = first {
+            Message::Step(down) => {
+                if let Some(palette) = &mut self.palette {
+                    palette.selected = palette::step(palette.selected, palette.found.len(), down);
+                }
+            }
+            Message::RunSelected => {
+                let picked = self.palette.as_mut().and_then(|p| {
+                    let at = p.selected;
+                    p.found.drain(..).nth(at)
+                });
+                if let Some(item) = picked {
                     return self.run(item.action);
                 }
             }
@@ -437,6 +467,7 @@ impl App {
             query: String::new(),
             found: items.clone(),
             items,
+            selected: 0,
         });
         operation::focus(Id::new(PALETTE))
     }
@@ -468,6 +499,12 @@ impl App {
             Action::ShowTerminal => {
                 if let Some(tab) = self.tabs.get_mut(self.current) {
                     tab.shown = !tab.shown;
+                }
+            }
+            Action::Clear => {
+                let entries = self.feed.entries.len();
+                if let Some(tab) = self.tabs.get_mut(self.current) {
+                    tab.clear(entries);
                 }
             }
             Action::Tab(_) | Action::Palette => {}
@@ -764,25 +801,28 @@ impl App {
         let input = text_input("busca una acción, o ssh <host>", &palette.query)
             .id(Id::new(PALETTE))
             .on_input(Message::Query)
-            .on_submit(Message::RunFirst)
+            .on_submit(Message::RunSelected)
             .size(15)
             .padding([8, 4])
             .style(style::bare_input);
-        let rows = column(palette.found.iter().take(8).enumerate().map(|(at, item)| {
-            let color = if at == 0 { style::TEXT } else { style::MUTED };
-            button(text(&item.label).size(13).color(color))
-                .width(Length::Fill)
-                .padding([6, 10])
-                .style(style::ghost(color))
-                .on_press(Message::Run(item.action.clone()))
-                .into()
-        }))
+        let rows = column(palette.found.iter().take(palette::SHOWN).enumerate().map(
+            |(at, item)| {
+                let picked = at == palette.selected;
+                let color = if picked { style::TEXT } else { style::MUTED };
+                button(text(&item.label).size(13).color(color))
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .style(style::tab(picked))
+                    .on_press(Message::Run(item.action.clone()))
+                    .into()
+            },
+        ))
         .spacing(2);
         let card = container(
             column![
                 input,
                 rows,
-                text("↩ ejecuta la primera   esc cierra")
+                text("↑↓ elige   ↩ ejecuta   esc cierra")
                     .size(11)
                     .color(style::MUTED),
             ]
@@ -892,13 +932,14 @@ impl App {
     /// The tab's blocks and the agent's entries, in the order they came;
     /// `None` when there is nothing to show yet.
     fn flow<'a>(&'a self, tab: Option<&'a Tab>) -> Option<Element<'a, Message>> {
-        let entries = if self.show_agent {
-            self.feed.entries.as_slice()
-        } else {
-            &[]
+        let since = tab.map_or(0, |t| t.since);
+        let entries = match self.feed.entries.get(since..) {
+            Some(entries) if self.show_agent => entries,
+            _ => &[],
         };
         let blocks = tab.map_or(&[][..], |t| t.blocks.as_slice());
-        let segments = flow::interleave(blocks.iter().map(|(after, _)| *after), entries.len());
+        let anchors = blocks.iter().map(|(after, _)| after.saturating_sub(since));
+        let segments = flow::interleave(anchors, entries.len());
         if segments.is_empty() {
             return None;
         }
@@ -1067,14 +1108,22 @@ impl App {
             .tabs
             .iter()
             .map(|t| t.term.subscription().map(Message::Terminal));
-        // Escape only matters while the palette is open.
+        // Escape and the arrows only matter while the palette is open.
         let escape = self.palette.as_ref().map(|_| {
-            iced::event::listen_with(|event, _, _| match event {
-                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                    ..
-                }) => Some(Message::ClosePalette),
-                _ => None,
+            iced::event::listen_with(|event, _, _| {
+                use iced::keyboard::{Event, Key, key::Named};
+                match event {
+                    iced::Event::Keyboard(Event::KeyPressed {
+                        key: Key::Named(named),
+                        ..
+                    }) => match named {
+                        Named::Escape => Some(Message::ClosePalette),
+                        Named::ArrowDown => Some(Message::Step(true)),
+                        Named::ArrowUp => Some(Message::Step(false)),
+                        _ => None,
+                    },
+                    _ => None,
+                }
             })
         });
         Subscription::batch(terms.chain(escape))
@@ -1249,6 +1298,7 @@ fn welcome() -> Element<'static, Message> {
                 key("⌘1-9", "ir a una pestaña"),
                 key("⌘J", "mostrar u ocultar al agente"),
                 key("⌘E", "ver la terminal viva"),
+                key("⌘K", "limpiar la pestaña"),
             ]
             .spacing(6),
         ]

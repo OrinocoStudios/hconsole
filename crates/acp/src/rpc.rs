@@ -7,9 +7,10 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use harness::launch::LaunchSpec;
 use serde_json::{Value, json};
@@ -70,6 +71,9 @@ pub struct Connection {
     waiting: Waiting,
     next_id: AtomicU64,
     child: Option<Child>,
+    /// How long a request may take; no limit when unset, as a prompt can
+    /// last hours.
+    patience: Option<Duration>,
 }
 
 impl Connection {
@@ -99,6 +103,7 @@ impl Connection {
             waiting,
             next_id: AtomicU64::new(1),
             child: None,
+            patience: None,
         }
     }
 
@@ -133,7 +138,21 @@ impl Connection {
             }
             return Err(RpcError::closed());
         }
-        rx.recv().unwrap_or_else(|_| Err(RpcError::closed()))
+        let Some(patience) = self.patience else {
+            return rx.recv().unwrap_or_else(|_| Err(RpcError::closed()));
+        };
+        rx.recv_timeout(patience).unwrap_or_else(|e| match e {
+            RecvTimeoutError::Timeout => Err(RpcError::new(
+                -32000,
+                format!("sin respuesta en {} s", patience.as_secs()),
+            )),
+            RecvTimeoutError::Disconnected => Err(RpcError::closed()),
+        })
+    }
+
+    /// Makes every request from here on fail after `patience`.
+    pub fn give_up_after(&mut self, patience: Duration) {
+        self.patience = Some(patience);
     }
 }
 
@@ -223,6 +242,19 @@ mod tests {
 
     fn write(writer: &mut PipeWriter, message: Value) {
         writeln!(writer, "{message}").unwrap();
+    }
+
+    #[test]
+    fn a_request_can_be_given_up_on() {
+        let mut conn = connect(Arc::new(Seen::default()), |mut r, _w| {
+            line(&mut r);
+            // Never answers, but stays there.
+            line(&mut r);
+        });
+        conn.give_up_after(Duration::from_millis(20));
+        let err = conn.request("initialize", json!({})).unwrap_err();
+        assert!(err.message.contains("sin respuesta"), "{}", err.message);
+        let _ = conn.request("end", json!({}));
     }
 
     #[test]

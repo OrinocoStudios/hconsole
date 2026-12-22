@@ -23,6 +23,15 @@ pub struct Resume {
     pub cwd: PathBuf,
     /// The SSH host its tools ran on, if any.
     pub host: Option<String>,
+    /// When it last changed, in seconds since 1970; 0 when unknown.
+    pub updated: i64,
+}
+
+impl Resume {
+    /// It changed so recently that another program may still be on it.
+    pub fn may_be_live(&self, now: i64) -> bool {
+        self.updated > 0 && now - self.updated < 120
+    }
 }
 
 /// A session in the list.
@@ -30,8 +39,8 @@ pub struct Resume {
 struct Row {
     agent: Agent,
     title: String,
-    /// Seconds since 1970; 0 when the agent gave no readable date.
-    updated: i64,
+    /// The account's place in the order of preference, first is 0.
+    rank: usize,
     resume: Resume,
 }
 
@@ -43,24 +52,31 @@ pub struct Sessions {
 
 impl Sessions {
     /// Adds what account `profile` listed. Accounts of one agent can share
-    /// their history: a session shows once, on the account that came first.
+    /// their history: a session shows once, on the account of lowest `rank`
+    /// whoever answers first.
     pub fn add(
         &mut self,
         profile: &str,
         agent: Agent,
+        rank: usize,
         found: Vec<Past>,
         hosts: &BTreeMap<String, String>,
     ) {
         for past in found {
             let known = |r: &Row| r.agent == agent && r.resume.id == past.id;
-            if self.rows.iter().any(known) {
+            if let Some(row) = self.rows.iter_mut().find(|r| known(r)) {
+                if rank < row.rank {
+                    row.rank = rank;
+                    row.resume.profile = profile.into();
+                }
                 continue;
             }
             self.rows.push(Row {
                 agent,
                 title: past.title,
-                updated: epoch(&past.updated).unwrap_or(0),
+                rank,
                 resume: Resume {
+                    updated: epoch(&past.updated).unwrap_or(0),
                     profile: profile.into(),
                     host: hosts.get(&past.id).cloned(),
                     id: past.id,
@@ -68,7 +84,8 @@ impl Sessions {
                 },
             });
         }
-        self.rows.sort_by_key(|r| std::cmp::Reverse(r.updated));
+        self.rows
+            .sort_by_key(|r| std::cmp::Reverse(r.resume.updated));
     }
 
     pub fn items(&self, now: i64, home: &Path) -> Vec<Item> {
@@ -89,7 +106,7 @@ impl Sessions {
             Item {
                 label: format!(
                     "{title}\n{} · {} · {place}",
-                    ago(row.updated, now),
+                    ago(row.resume.updated, now),
                     row.resume.profile
                 ),
                 action: Action::Resume(row.resume.clone()),
@@ -187,12 +204,14 @@ mod tests {
             past("a", "Arregla\n el login", "1970-01-01T01:00:00Z"),
             past("c", "", "raro"),
         ];
-        list.add("claude", Agent::Claude, claude.clone(), &hosts);
-        list.add("claude-2", Agent::Claude, claude, &hosts);
+        list.add("claude-2", Agent::Claude, 1, claude.clone(), &hosts);
+        list.add("claude", Agent::Claude, 0, claude.clone(), &hosts);
+        list.add("claude-3", Agent::Claude, 2, claude, &hosts);
         let long = "x".repeat(80);
         list.add(
             "codex",
             Agent::Codex,
+            3,
             vec![past("b", &long, "1970-01-01T02:00:00Z")],
             &hosts,
         );
@@ -213,6 +232,20 @@ mod tests {
             (first.id.as_str(), first.host.as_deref()),
             ("b", Some("homelab"))
         );
+    }
+
+    #[test]
+    fn only_a_session_changed_just_now_may_be_live() {
+        let at = |updated| Resume {
+            profile: "claude".into(),
+            id: "a".into(),
+            cwd: "/".into(),
+            host: None,
+            updated,
+        };
+        assert!(at(1000).may_be_live(1119));
+        assert!(!at(1000).may_be_live(1120));
+        assert!(!at(0).may_be_live(60), "no known date");
     }
 
     #[test]

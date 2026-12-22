@@ -60,6 +60,15 @@ pub fn settled(status: String) -> String {
     }
 }
 
+/// Whether a replayed session worked on an SSH host, through our remote
+/// tools: by their titles, as each agent writes them.
+pub fn worked_remotely(updates: &[Value]) -> bool {
+    updates.iter().any(|u| {
+        let title = u["title"].as_str().unwrap_or_default();
+        title.starts_with("remote: ") || title.starts_with("mcp__remote__")
+    })
+}
+
 /// Entries of a past session shown when it opens again.
 const HISTORY: usize = 200;
 
@@ -304,6 +313,10 @@ mod tests {
             said("agent_message_chunk", "Hecho"),
             said("agent_message_chunk", "."),
         ];
+        assert!(!worked_remotely(&updates));
+        assert!(worked_remotely(&[
+            json!({"sessionUpdate": "tool_call", "title": "remote: run_command"})
+        ]));
         let mut feed = Feed::default();
         feed.apply(&Event::Replayed(updates.clone()));
         assert_eq!(

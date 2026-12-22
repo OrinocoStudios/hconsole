@@ -12,7 +12,7 @@ use app::agent::{self, Ask, Command, Note, Reply, Settings};
 use app::attach::{self, Attached, tilde};
 use app::drop;
 use app::editor::{self, History, Mode, Submit};
-use app::feed::{Entry, Feed};
+use app::feed::{Entry, Feed, worked_remotely};
 use app::flow::{self, Segment};
 use app::git;
 use app::guard::guard;
@@ -782,6 +782,11 @@ impl App {
         profile: &config::Profile,
         found: Result<Vec<acp::past::Past>, String>,
     ) {
+        // The account in use first, then as the config has them.
+        let rank = match self.config.profiles().iter().position(|p| p == profile) {
+            _ if profile.name == self.account() => 0,
+            at => at.map_or(usize::MAX, |at| at + 1),
+        };
         let Some(palette) = &mut self.palette else {
             return;
         };
@@ -792,7 +797,7 @@ impl App {
         match found {
             Ok(found) => past
                 .sessions
-                .add(&profile.name, profile.agent, found, &self.hosts),
+                .add(&profile.name, profile.agent, rank, found, &self.hosts),
             Err(why) => past.failed.push(format!("{}: {why}", profile.name)),
         }
         palette.items = past.sessions.items(past::now(), &self.home);
@@ -821,6 +826,7 @@ impl App {
             ));
             return;
         }
+        let live = past.may_be_live(past::now());
         let cwd = past.cwd.to_string_lossy().into_owned();
         let opened = match past.host {
             Some(host) => self.open_in(Target::Ssh(host), None),
@@ -837,6 +843,12 @@ impl App {
                 id: past.id,
                 cwd: past.cwd,
             });
+        }
+        if live {
+            self.notice(
+                "esta sesión cambió hace un momento: si sigue abierta en otro programa, \
+                 ciérrala allí antes de escribir aquí",
+            );
         }
         self.ask(Command::Open);
     }
@@ -1305,6 +1317,19 @@ impl App {
                     set_profile(chat, to.clone());
                 }
                 chat.feed.apply(&event);
+                // Sessions older than `hosts` do not say where they worked.
+                if let acp::driver::Event::Replayed(updates) = &event
+                    && worked_remotely(updates)
+                    && chat
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.target == Target::Local)
+                {
+                    chat.feed.notice(
+                        "ojo: esta sesión trabajaba en un host SSH, pero aquí sus comandos \
+                         corren en este Mac",
+                    );
+                }
             }
             Note::Permission(ask, reply) => chat.asking.push_back((ask, reply)),
             Note::Done(outcome) => {

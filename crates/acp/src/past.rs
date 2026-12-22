@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use config::Profile;
 use serde_json::{Value, json};
@@ -11,6 +12,10 @@ use crate::rpc::Handler;
 
 /// Sessions asked for per account; older ones are left out.
 const LIMIT: usize = 200;
+
+/// An agent that takes longer to answer (a login waiting for a browser, no
+/// network) is stopped.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Past {
@@ -33,7 +38,11 @@ impl Handler for Quiet {
 /// The past sessions of `profile`, newest first; none when its agent
 /// cannot list them. Starts the agent just for this.
 pub fn list(launcher: &impl Launcher, profile: &Profile) -> Result<Vec<Past>, DriveError> {
-    let Launched { connection, spec } = launcher.launch(profile, Arc::new(Quiet))?;
+    let Launched {
+        mut connection,
+        spec,
+    } = launcher.launch(profile, Arc::new(Quiet))?;
+    connection.give_up_after(PATIENCE);
     let init = greet(&connection, &spec)?;
     if init["agentCapabilities"]["sessionCapabilities"]["list"].is_null() {
         return Ok(Vec::new());

@@ -9,8 +9,9 @@ use std::thread;
 
 pub use acp::driver::Saved;
 use acp::driver::{
-    Accounts, Driver, Event, Launched, PERMISSION_METHOD, Requests, permission_reply,
+    Accounts, Driver, Event, Launched, Launcher, PERMISSION_METHOD, Requests, permission_reply,
 };
+use acp::past::Past;
 use acp::rpc::{Connection, Handler, RpcError};
 use config::{Agent, Config, Profile};
 use harness::launch::{Dirs, Remote, Request, prepare};
@@ -22,6 +23,8 @@ pub enum Command {
     /// Moves the session to this profile, which may be newer than the
     /// session: the user's `/cambiar`.
     Switch(Profile),
+    /// Nothing but coming up, which shows a past session's history.
+    Open,
 }
 
 #[derive(Debug, Clone)]
@@ -84,39 +87,7 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         order,
         first,
     };
-    let skills = skills::discover(&skills::user_roots(&dirs.user_home));
-    let preamble = config
-        .harness
-        .preamble
-        .as_ref()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .unwrap_or_default();
-    let Config {
-        agent: agent_config,
-        skills: skills_config,
-        mcps,
-        ..
-    } = config;
-    let launch_dir = cwd.clone();
-    let launcher = move |profile: &Profile, handler: Arc<dyn Handler>| {
-        let grok_plugins = match profile.agent {
-            Agent::Grok => grok_process_plugins(),
-            _ => Vec::new(),
-        };
-        let request = Request {
-            base_preamble: &preamble,
-            skills: &skills,
-            disabled_skills: &skills_config.disabled,
-            enabled_mcps: &mcps.enabled,
-            grok_process_plugins: &grok_plugins,
-            claude_mode: agent_config.claude_mode.as_deref(),
-            remote: remote.clone(),
-        };
-        let spec = prepare(profile, &dirs, &request)?;
-        let connection = Connection::spawn(&spec, &launch_dir, handler)?;
-        Ok(Launched { connection, spec })
-    };
-
+    let launcher = launcher(config, dirs, cwd.clone(), remote);
     let (events, received) = mpsc::channel();
     let forward = notify.clone();
     thread::spawn(move || received.into_iter().for_each(|e| forward(Note::Event(e))));
@@ -137,6 +108,7 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
     notify(Note::Session(driver.session()));
     for command in inbox {
         let outcome = match command {
+            Command::Open => Ok(()),
             Command::Prompt(text) => driver.prompt(&text).map(drop),
             Command::Switch(to) => {
                 let name = to.name.clone();
@@ -146,6 +118,47 @@ fn run(settings: Settings, notify: Arc<dyn Fn(Note) + Send + Sync>, inbox: Recei
         };
         notify(Note::Session(driver.session()));
         notify(Note::Done(outcome.map_err(|e| e.to_string())));
+    }
+}
+
+/// The sessions `profile` had before, as its agent lists them.
+pub fn past(config: Config, dirs: Dirs, profile: &Profile) -> Result<Vec<Past>, String> {
+    let cwd = dirs.user_home.clone();
+    acp::past::list(&launcher(config, dirs, cwd, None), profile).map_err(|e| e.to_string())
+}
+
+/// Starts agents in `cwd` the way the harness prepares them.
+fn launcher(config: Config, dirs: Dirs, cwd: PathBuf, remote: Option<Remote>) -> impl Launcher {
+    let skills = skills::discover(&skills::user_roots(&dirs.user_home));
+    let preamble = config
+        .harness
+        .preamble
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let Config {
+        agent: agent_config,
+        skills: skills_config,
+        mcps,
+        ..
+    } = config;
+    move |profile: &Profile, handler: Arc<dyn Handler>| {
+        let grok_plugins = match profile.agent {
+            Agent::Grok => grok_process_plugins(),
+            _ => Vec::new(),
+        };
+        let request = Request {
+            base_preamble: &preamble,
+            skills: &skills,
+            disabled_skills: &skills_config.disabled,
+            enabled_mcps: &mcps.enabled,
+            grok_process_plugins: &grok_plugins,
+            claude_mode: agent_config.claude_mode.as_deref(),
+            remote: remote.clone(),
+        };
+        let spec = prepare(profile, &dirs, &request)?;
+        let connection = Connection::spawn(&spec, &cwd, handler)?;
+        Ok(Launched { connection, spec })
     }
 }
 

@@ -22,6 +22,9 @@ use crate::rpc::{Connection, Handler, RpcError};
 pub enum Event {
     /// A `session/update` from the active agent.
     Update(Value),
+    /// The updates a saved session replayed as it loaded, asked for with
+    /// [`Saved::show`].
+    Replayed(Vec<Value>),
     /// The session moved to another profile, and why.
     Relay { from: String, to: String, why: Why },
     /// A profile could not take the session over.
@@ -59,6 +62,8 @@ pub fn permission_reply(chosen: Option<&str>) -> Value {
 pub struct Saved {
     pub profile: String,
     pub session_id: String,
+    /// The user does not see its history yet: send it.
+    pub show: bool,
 }
 
 /// The accounts a session can be on.
@@ -136,6 +141,7 @@ impl<L: Launcher> Driver<L> {
             first_chunk: AtomicBool::new(true),
             muted: AtomicBool::new(false),
             rebuilding: AtomicBool::new(resuming),
+            replay: Mutex::new(saved.as_ref().filter(|s| s.show).map(|_| Vec::new())),
             events,
             requests,
         });
@@ -163,6 +169,10 @@ impl<L: Launcher> Driver<L> {
                     ));
                 }
                 recorder.rebuilding.store(false, Ordering::SeqCst);
+                let replay = recorder.replay.lock().unwrap().take();
+                if let Some(replay) = replay.filter(|_| resumed) {
+                    recorder.emit(Event::Replayed(replay));
+                }
                 return Ok(Self {
                     launcher,
                     profiles,
@@ -210,6 +220,7 @@ impl<L: Launcher> Driver<L> {
         Saved {
             profile: self.live.profile.name.clone(),
             session_id: self.live.session_id.clone(),
+            show: false,
         }
     }
 
@@ -365,10 +376,7 @@ fn open(
             recorder.emit(Event::Notice(note.clone()));
         }
     }
-    let init = connection.request("initialize", initialize())?;
-    if let Some(method) = &spec.auth_method {
-        connection.request("authenticate", json!({"methodId": method}))?;
-    }
+    let init = greet(&connection, &spec)?;
     let mut params = json!({"cwd": cwd, "mcpServers": []});
     merge(&mut params, &spec.session_new);
 
@@ -404,6 +412,16 @@ fn open(
     };
     Ok((live, resumed.is_some()))
 }
+
+/// Opens the connection as `spec` asks; returns what the agent can do.
+pub(crate) fn greet(connection: &Connection, spec: &LaunchSpec) -> Result<Value, RpcError> {
+    let init = connection.request("initialize", initialize())?;
+    if let Some(method) = &spec.auth_method {
+        connection.request("authenticate", json!({"methodId": method}))?;
+    }
+    Ok(init)
+}
+
 fn initialize() -> Value {
     json!({
         "protocolVersion": 1,
@@ -435,6 +453,8 @@ struct Recorder {
     muted: AtomicBool,
     /// Starting from a saved session: its replay fills the transcript.
     rebuilding: AtomicBool,
+    /// That replay, when the user is to see it.
+    replay: Mutex<Option<Vec<Value>>>,
     events: Sender<Event>,
     requests: Requests,
 }
@@ -453,6 +473,9 @@ impl Handler for Recorder {
             // a later relay hands it on.
             if self.rebuilding.load(Ordering::SeqCst) {
                 self.record(update);
+                if let Some(replay) = &mut *self.replay.lock().unwrap() {
+                    replay.push(update.clone());
+                }
             }
             return;
         }

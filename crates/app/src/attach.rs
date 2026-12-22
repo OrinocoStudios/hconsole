@@ -61,6 +61,15 @@ pub fn tail(text: &str, max: usize) -> String {
     format!("…{kept}")
 }
 
+/// `path` with the home folder written as `~`.
+pub fn tilde(path: &str, home: &std::path::Path) -> String {
+    match std::path::Path::new(path).strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.into(),
+    }
+}
+
 /// The block as context for the agent.
 pub fn context(block: &Block) -> String {
     let head = match (block.command.as_str(), block.exit) {

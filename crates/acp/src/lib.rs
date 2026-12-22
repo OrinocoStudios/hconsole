@@ -3,4 +3,5 @@
 //! session to the next profile when the active one runs out of quota.
 
 pub mod driver;
+pub mod past;
 pub mod rpc;

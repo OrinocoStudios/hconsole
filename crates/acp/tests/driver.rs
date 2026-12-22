@@ -100,9 +100,10 @@ fn answer(
     let mut say = |text: &str| writeln!(out, "{}", chunk(text)).unwrap();
     let end_turn = json!({"stopReason": "end_turn"});
     match msg["method"].as_str().unwrap() {
-        "initialize" => {
-            Ok(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}))
-        }
+        "initialize" => Ok(
+            json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true,
+                "sessionCapabilities": {"list": {}}}}),
+        ),
         "authenticate" if script.fail_auth => {
             Err(json!({"code": -32000, "message": "not logged in"}))
         }
@@ -110,6 +111,10 @@ fn answer(
         "session/new" if script.no_session_id => Ok(json!({})),
         "session/new" => Ok(json!({"sessionId": format!("s-{name}")})),
         "session/set_mode" => Ok(json!({})),
+        "session/list" if msg["params"]["cursor"] == "2" => Ok(json!({"sessions": [
+            {"sessionId": "old", "cwd": "/b"}, {"title": "no id"}]})),
+        "session/list" => Ok(json!({"nextCursor": "2", "sessions": [
+            {"sessionId": "new", "cwd": "/a", "title": "Fix it", "updatedAt": "2026-12-22T10:00:00Z"}]})),
         "session/load" if script.fail_load => {
             Err(json!({"code": -32002, "message": "no such session"}))
         }
@@ -241,7 +246,55 @@ fn saved(profile: &str, id: &str) -> Option<Saved> {
     Some(Saved {
         profile: profile.into(),
         session_id: id.into(),
+        show: false,
     })
+}
+
+#[test]
+fn a_past_session_opened_again_sends_its_history_once() {
+    let show = Saved {
+        show: true,
+        ..saved("a", "old-id").unwrap()
+    };
+    let mut run = start_with(&[("a", Agent::Claude, Script::default())], Some(show)).unwrap();
+    let replayed = Event::Replayed(vec![chunk("replayed history")["params"]["update"].clone()]);
+    assert_eq!(events(&run), [replayed]);
+    run.driver.prompt("go on").unwrap();
+    let after = events(&run);
+    assert!(!after.iter().any(|e| matches!(e, Event::Replayed(_))));
+}
+
+#[test]
+fn a_past_session_that_will_not_load_sends_no_history() {
+    let show = Saved {
+        show: true,
+        ..saved("a", "gone").unwrap()
+    };
+    let script = Script {
+        fail_load: true,
+        ..Script::default()
+    };
+    let run = start_with(&[("a", Agent::Claude, script)], Some(show)).unwrap();
+    assert!(!events(&run).iter().any(|e| matches!(e, Event::Replayed(_))));
+}
+
+#[test]
+fn past_sessions_are_listed_page_by_page() {
+    let fakes = Fakes {
+        scripts: HashMap::from([("a".to_owned(), Script::default())]),
+        logs: Logs::default(),
+    };
+    let found = acp::past::list(&fakes, &profile("a", Agent::Claude)).unwrap();
+    let ids: Vec<_> = found
+        .iter()
+        .map(|p| (p.id.as_str(), p.title.as_str()))
+        .collect();
+    assert_eq!(
+        ids,
+        [("new", "Fix it"), ("old", "")],
+        "one without id is left out"
+    );
+    assert_eq!(found[0].cwd, PathBuf::from("/a"));
 }
 
 #[test]

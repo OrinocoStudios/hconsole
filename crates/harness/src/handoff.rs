@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use crate::relay::Why;
 use crate::text::cap;
 
+/// How every handoff starts: [`last_request`] knows one by it.
+const OPENING: &str = "## Handoff\nYou are taking over this session from ";
 /// Turns kept word for word in a handoff; earlier ones are summarised.
 const RECENT_TURNS: usize = 6;
 /// Longest text kept for one of the last turns.
@@ -56,7 +58,7 @@ impl Transcript {
     /// Text for the first prompt of the agent taking over from `from`.
     pub fn handoff(&self, from: &str, why: Why) -> String {
         let mut text = format!(
-            "## Handoff\nYou are taking over this session from {from}{}. \
+            "{OPENING}{from}{}. \
              Carry on with the work; the workspace is as it was left.",
             why.handoff_words()
         );
@@ -91,9 +93,38 @@ impl Transcript {
     }
 }
 
+/// The user's request inside a handoff prompt, to show that instead of the
+/// whole; `None` for any other text.
+pub fn last_request(prompt: &str) -> Option<&str> {
+    let (_, last) = prompt.strip_prefix(OPENING)?.rsplit_once("\n\nUser: ")?;
+    let end = [
+        "\n\n### Files touched\n",
+        "\n\nReply to the user's last request.",
+    ]
+    .iter()
+    .filter_map(|after| last.find(after))
+    .min();
+    Some(&last[..end.unwrap_or(last.len())])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handoff_gives_back_the_request_it_carries() {
+        let mut t = Transcript::default();
+        t.user("Fix the login bug");
+        t.agent_chunk("Done");
+        t.user("Now the\n\nlogout");
+        let end = "\n\nReply to the user's last request.";
+        let text = t.handoff("claude", Why::Asked) + end;
+        assert_eq!(last_request(&text), Some("Now the\n\nlogout"));
+        t.touch(Path::new("src/a.rs"));
+        let text = t.handoff("claude", Why::Asked) + end;
+        assert_eq!(last_request(&text), Some("Now the\n\nlogout"));
+        assert_eq!(last_request("User: hi"), None);
+    }
 
     #[test]
     fn hands_over_turns_and_touched_files() {

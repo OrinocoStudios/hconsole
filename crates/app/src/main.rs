@@ -2,14 +2,14 @@
 //! below it and one editor at the bottom that types into the terminal or
 //! talks to the agent (⌘I switches). `/cambiar <perfil>` moves the session.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use app::accounts;
 use app::action::Action;
 use app::agent::{self, Ask, Command, Note, Reply, Settings};
-use app::attach::{self, Attached};
+use app::attach::{self, Attached, tilde};
 use app::drop;
 use app::editor::{self, History, Mode, Submit};
 use app::feed::{Entry, Feed};
@@ -17,6 +17,7 @@ use app::flow::{self, Segment};
 use app::git;
 use app::guard::guard;
 use app::palette::{self, Item};
+use app::past::{self, Resume, Sessions};
 use app::persist::{self, SavedSession, SavedTab, Workspace};
 use app::setup::{Target, font_found, host_session_vars, load_config, tab_command};
 use app::shell;
@@ -150,6 +151,8 @@ struct Chat {
     /// Permission requests waiting for the user, oldest first.
     asking: VecDeque<(Ask, Reply)>,
     busy: bool,
+    /// `saved` is a past session whose history the feed lacks.
+    unseen: bool,
 }
 
 impl Tab {
@@ -212,6 +215,8 @@ struct App {
     palette: Option<Palette>,
     /// The account last chosen, for new conversations.
     account: Option<String>,
+    /// The SSH host of each agent session that worked on one, by its id.
+    hosts: BTreeMap<String, String>,
     /// The window's size, once it said.
     size: Option<(f32, f32)>,
     /// A save is due.
@@ -222,12 +227,26 @@ struct App {
 struct Palette {
     /// What the empty search box says.
     hint: &'static str,
+    /// How `query` finds items.
+    search: fn(&[Item], &str) -> Vec<Item>,
     query: String,
     items: Vec<Item>,
     /// What `query` matches, searched when it changes rather than per frame.
     found: Vec<Item>,
     /// The row ↩ runs, moved with the arrows.
     selected: usize,
+    /// Set in the list of past sessions, which fills as accounts answer.
+    past: Option<PastList>,
+}
+
+struct PastList {
+    /// Tells this list's answers from those of one closed before.
+    id: u64,
+    sessions: Sessions,
+    /// Accounts yet to answer.
+    pending: usize,
+    /// What went wrong, by account.
+    failed: Vec<String>,
 }
 
 /// A running agent session and what it is pinned to.
@@ -261,6 +280,8 @@ enum Message {
     Detach,
     Send,
     Agent(u64, Note),
+    /// What an account listed for the past-session list with this id.
+    Past(u64, config::Profile, Result<Vec<acp::past::Past>, String>),
     Answer(Option<String>),
     Link(markdown::Uri),
     Query(String),
@@ -327,6 +348,7 @@ impl App {
             show_agent,
             palette: None,
             account: saved.account,
+            hosts: saved.hosts,
             size: saved.size,
             saving: false,
         };
@@ -360,6 +382,9 @@ impl App {
         if !self.open_in(saved.target.clone(), cwd.as_deref()) {
             self.unopened.push(saved);
             return;
+        }
+        if let (Target::Ssh(host), Some(session)) = (&saved.target, &saved.session) {
+            self.hosts.insert(session.id.clone(), host.clone());
         }
         let tab = self.tabs.last_mut().expect("just opened");
         tab.branch = cwd.as_deref().and_then(|cwd| git::branch(Path::new(cwd)));
@@ -398,6 +423,7 @@ impl App {
             history: self.history.entries().to_vec(),
             size: self.size,
             account: self.account.clone(),
+            hosts: self.hosts.clone(),
         }
     }
 
@@ -484,6 +510,7 @@ impl App {
                 | Message::CloseWindow
                 | Message::CheckSent(_)
                 | Message::Query(_)
+                | Message::Past(..)
                 | Message::Step(_)
         );
         let task = self.handle(message);
@@ -640,11 +667,12 @@ impl App {
             }
             Message::Query(query) => {
                 if let Some(palette) = &mut self.palette {
-                    palette.found = palette::search(&palette.items, &query);
+                    palette.found = (palette.search)(&palette.items, &query);
                     palette.query = query;
                     palette.selected = 0;
                 }
             }
+            Message::Past(id, profile, found) => self.on_past(id, &profile, found),
             Message::Step(down) => {
                 if let Some(palette) = &mut self.palette {
                     palette.selected = palette::step(palette.selected, palette.found.len(), down);
@@ -672,6 +700,7 @@ impl App {
             chat.saved = None;
             chat.asking.clear();
             chat.busy = false;
+            chat.unseen = false;
             chat.feed.notice("nueva sesión");
         }
     }
@@ -699,10 +728,12 @@ impl App {
             .into_iter()
             .map(|p| p.name)
             .collect();
-        self.show_palette(
-            "busca una acción, o ssh <host>",
-            palette::items(&hosts, &profiles),
-        )
+        let items = palette::items(&hosts, &profiles);
+        let focus = self.show_palette("busca una acción, o ssh <host>", items);
+        if let Some(palette) = &mut self.palette {
+            palette.search = palette::search;
+        }
+        focus
     }
 
     /// The accounts, with who each is signed in as, read afresh each time.
@@ -710,6 +741,112 @@ impl App {
         let accounts = accounts::list(&self.config, &self.home);
         let items = palette::accounts(&accounts, &self.account());
         self.show_palette("elige la cuenta del agente", items)
+    }
+
+    /// The past sessions of every account someone signed in to. Each agent
+    /// is asked on its own thread, and the list fills as they answer.
+    fn open_past(&mut self) -> Task<Message> {
+        let ready = accounts::list(&self.config, &self.home);
+        let profiles = self.config.profiles().into_iter();
+        let profiles: Vec<_> = profiles
+            .filter(|p| ready.iter().any(|a| a.name == p.name && a.ready))
+            .collect();
+        self.next_id += 1;
+        let id = self.next_id;
+        let focus = self.show_palette("busca en las sesiones pasadas", Vec::new());
+        if let Some(palette) = &mut self.palette {
+            palette.past = Some(PastList {
+                id,
+                sessions: Sessions::default(),
+                pending: profiles.len(),
+                failed: Vec::new(),
+            });
+        }
+        let asked = profiles.into_iter().map(|profile| {
+            let (config, dirs) = (self.config.clone(), self.dirs());
+            let (done, wait) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let found = agent::past(config, dirs, &profile);
+                let _ = done.send(Message::Past(id, profile, found));
+            });
+            Task::future(async move { wait.await.unwrap_or(Message::Focus) })
+        });
+        Task::batch(asked.chain([focus]))
+    }
+
+    /// Adds an account's answer to the past-session list, if it still
+    /// shows. The row picked stays picked as others join.
+    fn on_past(
+        &mut self,
+        id: u64,
+        profile: &config::Profile,
+        found: Result<Vec<acp::past::Past>, String>,
+    ) {
+        let Some(palette) = &mut self.palette else {
+            return;
+        };
+        let Some(past) = palette.past.as_mut().filter(|p| p.id == id) else {
+            return;
+        };
+        past.pending = past.pending.saturating_sub(1);
+        match found {
+            Ok(found) => past
+                .sessions
+                .add(&profile.name, profile.agent, found, &self.hosts),
+            Err(why) => past.failed.push(format!("{}: {why}", profile.name)),
+        }
+        palette.items = past.sessions.items(past::now(), &self.home);
+        let picked = palette.found.get(palette.selected).cloned();
+        palette.found = (palette.search)(&palette.items, &palette.query);
+        // The first row is where the list opens, not a choice.
+        palette.selected = picked
+            .filter(|_| palette.selected > 0)
+            .and_then(|p| palette.found.iter().position(|i| i.action == p.action))
+            .unwrap_or(0);
+    }
+
+    /// Opens a past session in a tab of its own, or goes to the tab that
+    /// has it: two agents on one session would write over each other.
+    fn resume(&mut self, past: Resume) {
+        self.show_agent = true;
+        let on_it = |t: &Tab| t.chat.saved.as_ref().is_some_and(|s| s.id == past.id);
+        if let Some(at) = self.tabs.iter().position(on_it) {
+            self.select(at);
+            return;
+        }
+        if !past.cwd.is_dir() {
+            self.notice(format!(
+                "no puedo abrir esa sesión: ya no existe la carpeta {}",
+                past.cwd.display()
+            ));
+            return;
+        }
+        let cwd = past.cwd.to_string_lossy().into_owned();
+        let opened = match past.host {
+            Some(host) => self.open_in(Target::Ssh(host), None),
+            None => self.open_in(Target::Local, Some(&cwd)),
+        };
+        if !opened {
+            return;
+        }
+        self.set_mode(Mode::Agent, None);
+        if let Some(chat) = self.chat_mut() {
+            chat.unseen = true;
+            chat.saved = Some(SavedSession {
+                profile: past.profile,
+                id: past.id,
+                cwd: past.cwd,
+            });
+        }
+        self.ask(Command::Open);
+    }
+
+    fn dirs(&self) -> Dirs {
+        Dirs {
+            user_home: self.home.clone(),
+            state: self.home.join(STATE),
+            adapters: installed_adapters(),
+        }
     }
 
     /// The account the current tab's conversation is on, or would start on.
@@ -808,10 +945,12 @@ impl App {
     fn show_palette(&mut self, hint: &'static str, items: Vec<Item>) -> Task<Message> {
         self.palette = Some(Palette {
             hint,
+            search: palette::matching,
             query: String::new(),
             found: items.clone(),
             items,
             selected: 0,
+            past: None,
         });
         operation::focus(Id::new(PALETTE))
     }
@@ -837,6 +976,8 @@ impl App {
             Action::Ssh(host) => self.open(Target::Ssh(host)),
             Action::Profile(profile) => self.use_account(profile, false),
             Action::NewSession => self.new_session(),
+            Action::Past => return self.open_past(),
+            Action::Resume(past) => self.resume(past),
             Action::ToggleAgent => self.show_agent = !self.show_agent,
             Action::ToggleMode => {
                 let attached = self.current_tab_mut().and_then(|t| t.attached.take());
@@ -1108,17 +1249,14 @@ impl App {
             };
             let settings = Settings {
                 config: self.config.clone(),
-                dirs: Dirs {
-                    user_home: self.home.clone(),
-                    state: self.home.join(".local/state/orinoco-term"),
-                    adapters: installed_adapters(),
-                },
+                dirs: self.dirs(),
                 cwd: cwd.clone(),
                 remote,
                 first: self.account.clone(),
                 saved: saved.map(|s| agent::Saved {
                     profile: s.profile,
                     session_id: s.id,
+                    show: tab.chat.unseen,
                 }),
             };
             self.generation += 1;
@@ -1150,6 +1288,10 @@ impl App {
         match note {
             Note::Session(now) => {
                 if let Some(session) = &chat.session {
+                    if let Target::Ssh(host) = &session.target {
+                        self.hosts.insert(now.session_id.clone(), host.clone());
+                    }
+                    chat.unseen = false;
                     chat.saved = Some(SavedSession {
                         profile: now.profile.clone(),
                         id: now.session_id,
@@ -1247,32 +1389,37 @@ impl App {
             .size(15)
             .padding([8, 4])
             .style(style::bare_input);
-        let rows = column(palette.found.iter().take(palette::SHOWN).enumerate().map(
-            |(at, item)| {
-                let picked = at == palette.selected;
-                let color = if picked { style::TEXT } else { style::MUTED };
-                button(text(&item.label).size(13).color(color))
-                    .width(Length::Fill)
-                    .padding([6, 10])
-                    .style(style::tab(picked))
-                    .on_press(Message::Run(item.action.clone()))
-                    .into()
-            },
-        ))
+        let first = palette::first_shown(palette.selected);
+        let shown = palette.found.iter().enumerate().skip(first);
+        let rows = column(shown.take(palette::SHOWN).map(|(at, item)| {
+            let picked = at == palette.selected;
+            let color = if picked { style::TEXT } else { style::MUTED };
+            button(text(&item.label).size(13).color(color))
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(style::tab(picked))
+                .on_press(Message::Run(item.action.clone()))
+                .into()
+        }))
         .spacing(2);
-        let card = container(
-            column![
-                input,
-                rows,
-                text("↑↓ elige   ↩ ejecuta   esc cierra")
-                    .size(11)
-                    .color(style::MUTED),
-            ]
-            .spacing(8),
-        )
-        .padding(12)
-        .width(560)
-        .style(style::card(style::LINE));
+        let mut help = "↑↓ elige   ↩ ejecuta   esc cierra".to_owned();
+        if let Some(past) = &palette.past {
+            if past.pending > 0 {
+                help = format!("buscando sesiones…   {help}");
+            } else if palette.found.is_empty() {
+                help = "ninguna sesión   esc cierra".into();
+            } else {
+                help = format!("{} sesiones   {help}", palette.found.len());
+            }
+            for why in &past.failed {
+                help = format!("{help}\n{why}");
+            }
+        }
+        let card =
+            container(column![input, rows, text(help).size(11).color(style::MUTED),].spacing(8))
+                .padding(12)
+                .width(560)
+                .style(style::card(style::LINE));
         let backdrop = mouse_area(
             center(opaque(card))
                 .padding(iced::Padding::default().top(90))
@@ -1466,6 +1613,10 @@ impl App {
             .padding(0)
             .style(style::ghost(color))
             .on_press(Message::Run(Action::Accounts)),
+            button(text("sesiones").size(style::small()))
+                .padding([1, 6])
+                .style(style::ghost(style::MUTED))
+                .on_press(Message::Run(Action::Past)),
             button(text("nueva sesión").size(style::small()))
                 .padding([1, 6])
                 .style(style::ghost(style::MUTED))
@@ -1764,6 +1915,7 @@ fn welcome() -> Element<'static, Message> {
                 key("⌘E", "ver la terminal viva"),
                 key("⌘K", "limpiar la pestaña"),
                 key("⌘U", "elegir o añadir cuenta del agente"),
+                key("⌘Y", "sesiones pasadas del agente"),
             ]
             .spacing(6),
         ]
@@ -1784,15 +1936,6 @@ fn after(delay: std::time::Duration, message: Message) -> Task<Message> {
         let _ = wait.await;
         message
     })
-}
-
-/// `path` with the home folder written as `~`.
-fn tilde(path: &str, home: &std::path::Path) -> String {
-    match std::path::Path::new(path).strip_prefix(home) {
-        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => path.into(),
-    }
 }
 
 /// A binary built next to this one.

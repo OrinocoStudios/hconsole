@@ -2,6 +2,7 @@
 //! agent conversations, and the session each was on. Only the last state,
 //! in one file; long-term memory is another matter.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -9,7 +10,7 @@ use iced_term::blocks::Block;
 use serde::{Deserialize, Serialize};
 
 use crate::editor::Mode;
-use crate::feed::{Entry, Feed};
+use crate::feed::{Entry, Feed, settled};
 use crate::setup::Target;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,6 +29,9 @@ pub struct Workspace {
     pub size: Option<(f32, f32)>,
     /// The account last chosen: new conversations start on it.
     pub account: Option<String>,
+    /// The SSH host of each agent session that worked on one, by its id:
+    /// opened again it must not run its tools here.
+    pub hosts: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,9 +58,6 @@ pub struct SavedSession {
     /// it only loads from there.
     pub cwd: PathBuf,
 }
-
-/// What a tool shows when the app closed before it ended.
-const CUT: &str = "interrumpida";
 
 impl SavedTab {
     /// The numbers made to agree with what was read, whatever the file says.
@@ -93,11 +94,7 @@ pub fn load_feed(saved: Vec<SavedEntry>) -> Feed {
         SavedEntry::Tool { id, title, status } => Entry::Tool {
             id,
             title,
-            // No agent is running it any more.
-            status: match status.as_str() {
-                "completed" | "failed" => status,
-                _ => CUT.into(),
-            },
+            status: settled(status),
         },
     };
     Feed {
@@ -160,6 +157,7 @@ mod tests {
             history: vec!["ls".into()],
             size: Some((1200.0, 800.0)),
             account: Some("claude-2".into()),
+            hosts: BTreeMap::from([("s-2".into(), "homelab".into())]),
             current: 1,
             tabs: vec![
                 SavedTab {
@@ -222,7 +220,10 @@ mod tests {
             tool("completed"),
         ];
         assert_eq!(save_feed(&load_feed(said.clone())), said);
-        assert_eq!(save_feed(&load_feed(vec![tool("pending")])), [tool(CUT)]);
+        assert_eq!(
+            save_feed(&load_feed(vec![tool("pending")])),
+            [tool("interrumpida")]
+        );
     }
 
     #[test]

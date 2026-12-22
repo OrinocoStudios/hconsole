@@ -2,6 +2,7 @@
 //! its tool calls and notices about relays, built from driver events.
 
 use acp::driver::Event;
+use harness::handoff::last_request;
 use harness::relay::Why;
 use iced::widget::markdown;
 use serde_json::Value;
@@ -51,6 +52,17 @@ impl PartialEq for Reply {
     }
 }
 
+/// The status of a tool no agent runs any more.
+pub fn settled(status: String) -> String {
+    match status.as_str() {
+        "completed" | "failed" => status,
+        _ => "interrumpida".into(),
+    }
+}
+
+/// Entries of a past session shown when it opens again.
+const HISTORY: usize = 200;
+
 #[derive(Debug, Default)]
 pub struct Feed {
     pub entries: Vec<Entry>,
@@ -68,6 +80,7 @@ impl Feed {
     pub fn apply(&mut self, event: &Event) {
         match event {
             Event::Update(message) => self.update(&message["params"]["update"]),
+            Event::Replayed(updates) => self.replay(updates),
             Event::Relay { from, to, why } => self.notice(match why {
                 Why::OutOfQuota => format!("{from} sin cuota → {to}"),
                 Why::NoLogin => format!("{from} sin login → {to}"),
@@ -78,6 +91,41 @@ impl Feed {
                 self.notice(format!("{profile} skipped: {reason}"))
             }
         }
+    }
+
+    /// The end of a past session, from the updates its agent replayed.
+    fn replay(&mut self, updates: &[Value]) {
+        let mut past = Feed::default();
+        for update in updates {
+            if update["sessionUpdate"] == "user_message_chunk" {
+                let text = update["content"]["text"].as_str().unwrap_or_default();
+                if let Some(request) = last_request(text) {
+                    past.notice("relevo desde otro agente");
+                    past.user(request);
+                    continue;
+                }
+                match past.entries.last_mut() {
+                    // One message can come in parts.
+                    Some(Entry::User(said)) => *said = format!("{said}\n{text}"),
+                    _ => past.user(text),
+                }
+            } else {
+                past.update(update);
+            }
+        }
+        let earlier = past.entries.len().saturating_sub(HISTORY);
+        if earlier > 0 {
+            self.notice(format!("{earlier} entradas anteriores no se muestran"));
+        }
+        self.entries
+            .extend(past.entries.into_iter().skip(earlier).map(|e| match e {
+                Entry::Tool { id, title, status } => Entry::Tool {
+                    id,
+                    title,
+                    status: settled(status),
+                },
+                entry => entry,
+            }));
     }
 
     fn update(&mut self, update: &Value) {
@@ -243,6 +291,45 @@ mod tests {
                 Entry::Notice("codex → claude".into()),
                 Entry::Notice("grok skipped: no login".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn a_replayed_session_shows_its_end_with_no_tool_running() {
+        let said = |kind: &str, text: &str| json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+        let mut updates = vec![
+            said("user_message_chunk", "arregla"),
+            said("user_message_chunk", "esto"),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "1", "title": "ls", "status": "pending"}),
+            said("agent_message_chunk", "Hecho"),
+            said("agent_message_chunk", "."),
+        ];
+        let mut feed = Feed::default();
+        feed.apply(&Event::Replayed(updates.clone()));
+        assert_eq!(
+            feed.entries,
+            [
+                Entry::User("arregla\nesto".into()),
+                Entry::Tool {
+                    id: "1".into(),
+                    title: "ls".into(),
+                    status: "interrumpida".into(),
+                },
+                Entry::Agent("Hecho.".into()),
+            ]
+        );
+        for n in 0..HISTORY {
+            updates.push(said(
+                ["user_message_chunk", "agent_message_chunk"][n % 2],
+                "x",
+            ));
+        }
+        let mut feed = Feed::default();
+        feed.apply(&Event::Replayed(updates));
+        assert_eq!(feed.entries.len(), HISTORY + 1);
+        assert_eq!(
+            feed.entries[0],
+            Entry::Notice("3 entradas anteriores no se muestran".into())
         );
     }
 

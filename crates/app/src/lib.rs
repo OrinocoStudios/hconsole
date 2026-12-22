@@ -12,6 +12,7 @@ pub mod flow;
 pub mod git;
 pub mod guard;
 pub mod palette;
+pub mod past;
 pub mod persist;
 pub mod setup;
 pub mod shell;

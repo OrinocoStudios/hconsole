@@ -18,6 +18,7 @@ pub fn items(hosts: &[String], profiles: &[String]) -> Vec<Item> {
     let mut items = vec![
         item("Nueva pestaña local".into(), Action::NewTab),
         item("Nueva sesión de agente".into(), Action::NewSession),
+        item("Sesiones pasadas del agente".into(), Action::Past),
         item(
             "Cambiar editor: terminal / agente".into(),
             Action::ToggleMode,
@@ -65,17 +66,22 @@ fn ssh(host: &str) -> Item {
     }
 }
 
-/// The items `query` matches, best first. `ssh <host>` also offers a host
-/// that is not in `~/.ssh/config`.
-pub fn search(items: &[Item], query: &str) -> Vec<Item> {
-    let typed = query.trim();
-    let query = typed.to_lowercase();
+/// The items `query` matches, best first.
+pub fn matching(items: &[Item], query: &str) -> Vec<Item> {
+    let query = query.trim().to_lowercase();
     let mut found: Vec<(usize, &Item)> = items
         .iter()
         .filter_map(|item| rank(&item.label.to_lowercase(), &query).map(|r| (r, item)))
         .collect();
     found.sort_by_key(|(rank, _)| *rank);
-    let mut found: Vec<Item> = found.into_iter().map(|(_, item)| item.clone()).collect();
+    found.into_iter().map(|(_, item)| item.clone()).collect()
+}
+
+/// [`matching`] for the palette of actions: `ssh <host>` also offers a
+/// host that is not in `~/.ssh/config`.
+pub fn search(items: &[Item], query: &str) -> Vec<Item> {
+    let typed = query.trim();
+    let mut found = matching(items, query);
     // The host as typed: a user name is case-sensitive.
     if let Some(host) = typed
         .get(..4)
@@ -126,17 +132,21 @@ pub fn ssh_hosts(config: &str) -> Vec<String> {
     hosts
 }
 
-/// Rows the palette shows.
+/// Rows the palette shows at once.
 pub const SHOWN: usize = 8;
 
-/// The row picked after an arrow press: it wraps around the rows shown.
+/// The row picked after an arrow press: it wraps around what was found.
 pub fn step(selected: usize, found: usize, down: bool) -> usize {
-    let rows = found.min(SHOWN);
-    match (rows, down) {
+    match (found, down) {
         (0, _) => 0,
-        (_, true) => (selected + 1) % rows,
-        (_, false) => (selected + rows - 1) % rows,
+        (_, true) => (selected + 1) % found,
+        (_, false) => (selected + found - 1) % found,
     }
+}
+
+/// The first row shown, so that the one picked is among the [`SHOWN`].
+pub fn first_shown(selected: usize) -> usize {
+    (selected + 1).saturating_sub(SHOWN)
 }
 
 #[cfg(test)]
@@ -167,13 +177,15 @@ mod tests {
     }
 
     #[test]
-    fn arrows_walk_the_rows_shown_and_wrap() {
+    fn arrows_walk_all_the_rows_and_the_list_follows() {
         assert_eq!(step(0, 3, true), 1);
         assert_eq!(step(2, 3, true), 0);
         assert_eq!(step(0, 3, false), 2);
-        // Only the rows on screen count.
-        assert_eq!(step(SHOWN - 1, 20, true), 0);
-        assert_eq!(step(0, 20, false), SHOWN - 1);
+        assert_eq!(step(SHOWN - 1, 20, true), SHOWN);
+        assert_eq!(step(0, 20, false), 19);
+        assert_eq!(first_shown(SHOWN - 1), 0);
+        assert_eq!(first_shown(SHOWN), 1);
+        assert_eq!(first_shown(19), 20 - SHOWN);
         // Nothing found: nothing to pick.
         assert_eq!(step(0, 0, true), 0);
     }

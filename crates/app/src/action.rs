@@ -14,6 +14,10 @@ pub enum Action {
     Accounts,
     /// Set up another account for this agent and sign in to it.
     AddAccount(config::Agent),
+    /// List the agent's past sessions (⌘Y).
+    Past,
+    /// Open a past session in a tab of its own.
+    Resume(crate::past::Resume),
     NewSession,
     /// Show or hide the agent's entries in the flow.
     ToggleAgent,
